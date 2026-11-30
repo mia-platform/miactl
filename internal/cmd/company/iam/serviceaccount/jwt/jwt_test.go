@@ -18,74 +18,91 @@ package jwt
 import (
 	"bytes"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/mia-platform/miactl/internal/client"
+	"github.com/mia-platform/miactl/internal/iam"
 	"github.com/mia-platform/miactl/internal/resources"
 )
 
-func TestRequestFromKey(t *testing.T) {
+func TestPublicKeyFromKey(t *testing.T) {
 	key, err := generateRSAKey()
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
-	payload := requestFromKey("testName", resources.IAMRoleCompanyOwner, key)
-	assert.Equal(t, "testName", payload.Name)
-	assert.Equal(t, resources.IAMRoleCompanyOwner, payload.Role)
-	assert.Equal(t, "sig", payload.PublicKey.Use)
-	assert.Equal(t, "RSA", payload.PublicKey.Type)
-	assert.Equal(t, "RSA256", payload.PublicKey.Algorithm)
-	assert.NotEmpty(t, payload.PublicKey.Modulus)
-	assert.Equal(t, "AQAB", payload.PublicKey.Exponent)
+	publicKey := publicKeyFromKey(key)
+	assert.Equal(t, "sig", publicKey.Use)
+	assert.Equal(t, "RSA", publicKey.Type)
+	assert.Equal(t, "RS256", publicKey.Algorithm)
+	assert.Equal(t, defaultKeyID, publicKey.KeyID)
+	assert.NotEmpty(t, publicKey.Modulus)
+	assert.Equal(t, "AQAB", publicKey.Exponent)
 }
 
 func TestCreateServiceAccount(t *testing.T) {
+	companyID := "company-id"
 	testCases := map[string]struct {
-		server    *httptest.Server
-		companyID string
-		role      resources.IAMRole
-		expectErr bool
+		companyID     string
+		role          resources.IAMRole
+		roles         []iam.Role
+		fail          bool
+		expectErr     bool
+		expectCreated bool
 	}{
-		"create successul": {
-			server:    testServer(t),
-			companyID: "company",
-			role:      resources.IAMRoleGuest,
+		"create successful": {
+			companyID:     companyID,
+			role:          resources.IAMRoleGuest,
+			expectCreated: true,
 		},
 		"wrong role": {
-			server:    testServer(t),
-			companyID: "unused",
+			companyID: companyID,
 			role:      resources.IAMRole("wrong"),
 			expectErr: true,
 		},
-		"remote error": {
-			server:    testServer(t),
-			companyID: "error",
+		"missing company": {
 			role:      resources.IAMRoleGuest,
 			expectErr: true,
+		},
+		"remote error": {
+			companyID: companyID,
+			role:      resources.IAMRoleGuest,
+			fail:      true,
+			expectErr: true,
+		},
+		"role not assigned keeps the credentials": {
+			companyID:     companyID,
+			role:          resources.IAMRoleGuest,
+			roles:         []iam.Role{},
+			expectErr:     true,
+			expectCreated: true,
 		},
 	}
 
 	for testName, testCase := range testCases {
 		t.Run(testName, func(t *testing.T) {
-			server := testCase.server
-			defer server.Close()
-			client, err := client.APIClientForConfig(&client.Config{
-				Host: server.URL,
-			})
-			require.NoError(t, err)
-			response, err := createJWTServiceAccount(t.Context(), client, "foo", testCase.companyID, testCase.role)
+			fake := iam.NewFakeRBAC(t, companyID)
+			fake.Fail = testCase.fail
+			if testCase.roles != nil {
+				fake.Roles = testCase.roles
+			}
+
+			credentials, err := createJWTServiceAccount(t.Context(), fake.Client(t), "foo", testCase.companyID, testCase.role)
 			if testCase.expectErr {
 				assert.Error(t, err)
-				assert.Nil(t, response)
 			} else {
-				assert.NoError(t, err)
-				assert.NotNil(t, response)
+				require.NoError(t, err)
+				assert.Equal(t, `POST /api/rbac/authz/principals/principal-new/assign {"appliedToScopes":["/"],"id":"role-guest"}`, fake.Calls[1])
 			}
+			if !testCase.expectCreated {
+				assert.Nil(t, credentials)
+				return
+			}
+			require.NotNil(t, credentials)
+			assert.Equal(t, "new-client-id", credentials.ClientID)
+			assert.Equal(t, defaultKeyID, credentials.KeyID)
+			assert.Contains(t, fake.Calls[0], `POST /api/rbac/service-accounts/register {"client_name":"foo","jwks":{"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":"miactl"`)
 		})
 	}
 }
@@ -116,34 +133,4 @@ func TestSaveCredentials(t *testing.T) {
 	err = saveCredentialsIfNeeded(testCredentials, testFile, testBuffer)
 	assert.NoError(t, err)
 	assert.Equal(t, expectedString, testBuffer.String())
-}
-
-func testServer(t *testing.T) *httptest.Server {
-	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == fmt.Sprintf(companyServiceAccountsEndpointTemplate, "company"):
-			body := &resources.ServiceAccount{
-				ClientID:         "client-id",
-				ClientIDIssuedAt: 0,
-			}
-			data, err := resources.EncodeResourceToJSON(body)
-			require.NoError(t, err)
-			w.Write(data)
-		case r.Method == http.MethodPost && r.URL.Path == fmt.Sprintf(companyServiceAccountsEndpointTemplate, "error"):
-			body := &resources.APIError{
-				Message:    "error",
-				StatusCode: 400,
-			}
-			data, err := resources.EncodeResourceToJSON(body)
-			require.NoError(t, err)
-			w.WriteHeader(http.StatusBadRequest)
-			w.Write(data)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-			assert.Failf(t, "unexpected http call", "received call with method: %s uri %s", r.Method, r.RequestURI)
-		}
-	}))
-
-	return server
 }

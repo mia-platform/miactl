@@ -17,7 +17,6 @@ package iam
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -42,14 +41,17 @@ func EditCmd(options *clioptions.CLIOptions) *cobra.Command {
 			cobra.CheckErr(err)
 			client, err := client.APIClientForConfig(restConfig)
 			cobra.CheckErr(err)
+			role := options.ProjectIAMRole
+			if len(options.Environment) > 0 {
+				role = options.EnvironmentIAMRole
+			}
 			changes := roleChanges{
 				companyID:       restConfig.CompanyID,
 				projectID:       restConfig.ProjectID,
 				entityID:        options.EntityID,
 				entityType:      args[0],
 				environmentName: options.Environment,
-				environmentRole: options.EnvironmentIAMRole,
-				projectRole:     &options.ProjectIAMRole,
+				role:            role,
 			}
 			return editRoleForEntity(cmd.Context(), client, changes)
 		},
@@ -58,6 +60,7 @@ func EditCmd(options *clioptions.CLIOptions) *cobra.Command {
 	options.AddEditCompanyIAMFlags(cmd.Flags())
 	cmd.MarkFlagsRequiredTogether("environment-role", "environment")
 	cmd.MarkFlagsMutuallyExclusive("environment-role", "project-role")
+	cmd.MarkFlagsOneRequired("environment-role", "project-role")
 
 	if err := cmd.RegisterFlagCompletionFunc("project-role", resources.IAMRoleCompletion(true)); err != nil {
 		// we panic here because if we reach here, something nasty is happening in flag autocomplete registration
@@ -73,37 +76,12 @@ func EditCmd(options *clioptions.CLIOptions) *cobra.Command {
 }
 
 func editRoleForEntity(ctx context.Context, client *client.APIClient, changes roleChanges) error {
-	if len(changes.companyID) == 0 {
-		return errors.New("missing company id, please set one with the flag or context")
+	switch {
+	case len(changes.environmentName) > 0 && !resources.IsValidEnvironmentRole(resources.IAMRole(changes.role)):
+		return fmt.Errorf("invalid role for environment: %s", changes.role)
+	case len(changes.environmentName) == 0 && !resources.IsValidIAMRole(resources.IAMRole(changes.role), true):
+		return fmt.Errorf("invalid role for project: %s", changes.role)
 	}
 
-	if len(changes.projectID) == 0 {
-		return errors.New("missing project id, please set one with the flag or context")
-	}
-
-	if len(changes.entityID) == 0 {
-		return errors.New("missing entity id, please set one with the flag")
-	}
-
-	if changes.projectRole != nil && len(*changes.projectRole) > 0 && !resources.IsValidIAMRole(resources.IAMRole(*changes.projectRole), true) {
-		return fmt.Errorf("invalid role for project: %s", *changes.projectRole)
-	}
-
-	if len(changes.environmentRole) > 0 && !resources.IsValidEnvironmentRole(resources.IAMRole(changes.environmentRole)) {
-		return fmt.Errorf("invalid role for environment: %s", changes.environmentRole)
-	}
-
-	payload := payloadForChanges(changes)
-
-	resp, err := iam.EditIAMResourceRole(ctx, client, changes.companyID, changes.entityID, changes.entityType, payload)
-	if err != nil {
-		return fmt.Errorf("error executing request: %w", err)
-	}
-
-	if err := resp.Error(); err != nil {
-		return err
-	}
-
-	fmt.Printf("%s %s role successfully updated\n", changes.entityType, changes.entityID)
-	return nil
+	return applyRoleChanges(ctx, client, changes)
 }

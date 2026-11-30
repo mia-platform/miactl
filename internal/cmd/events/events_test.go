@@ -16,6 +16,7 @@
 package events
 
 import (
+	"bytes"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -26,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/mia-platform/miactl/internal/client"
+	"github.com/mia-platform/miactl/internal/clioptions"
 	"github.com/mia-platform/miactl/internal/printer"
 	"github.com/mia-platform/miactl/internal/resources"
 )
@@ -150,4 +152,20 @@ func testServer(t *testing.T) *httptest.Server {
 		}
 	}))
 	return server
+}
+
+func TestCommandUsesResourceNameArg(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	server := testServer(t)
+	defer server.Close()
+
+	o := clioptions.NewCLIOptions()
+	o.Endpoint = server.URL
+	o.ProjectID = "found"
+	o.Environment = "env-id"
+
+	cmd := Command(o)
+	cmd.SetArgs([]string{"resource"})
+	cmd.SetOut(&bytes.Buffer{})
+	require.NoError(t, cmd.Execute())
 }

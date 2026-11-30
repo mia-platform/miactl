@@ -19,8 +19,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mia-platform/miactl/internal/clioptions"
-	"github.com/mia-platform/miactl/internal/cmd/company/iam/serviceaccount/basic"
 	"github.com/mia-platform/miactl/internal/cmd/company/iam/serviceaccount/jwt"
+	"github.com/mia-platform/miactl/internal/iam"
 )
 
 func CreateServiceAccountCmd(o *clioptions.CLIOptions) *cobra.Command {
@@ -32,7 +32,7 @@ func CreateServiceAccountCmd(o *clioptions.CLIOptions) *cobra.Command {
 
 	// add sub commands
 	createCmd.AddCommand(
-		basic.ServiceAccountCmd(o),
+		iam.NotAvailableCmd("basic", "Create a new basic authentication service account"),
 		jwt.ServiceAccountCmd(o),
 	)
 
