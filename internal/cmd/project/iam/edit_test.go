@@ -16,138 +16,100 @@
 package iam
 
 import (
-	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/mia-platform/miactl/internal/client"
 	"github.com/mia-platform/miactl/internal/iam"
-	"github.com/mia-platform/miactl/internal/resources"
 )
 
 func TestEditRoleForEntity(t *testing.T) {
 	companyID := "company"
 	projectID := "project"
-	entityID := "entity-id"
-	role := string(resources.IAMRoleDeveloper)
-	wrongRole := "wrong"
-	testCases := map[string]struct {
-		server     *httptest.Server
-		roleChange roleChanges
-		err        bool
-	}{
-		"update user": {
-			server: iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.UsersEntityName),
-			roleChange: roleChanges{
-				companyID:   companyID,
-				projectID:   projectID,
-				entityID:    entityID,
-				entityType:  iam.UsersEntityName,
-				projectRole: &role,
-			},
-		},
-		"update group": {
-			server: iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.GroupsEntityName),
-			roleChange: roleChanges{
-				companyID:   companyID,
-				projectID:   projectID,
-				entityID:    entityID,
-				entityType:  iam.GroupsEntityName,
-				projectRole: &role,
-			},
-		},
-		"update service account": {
-			server: iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.ServiceAccountsEntityName),
-			roleChange: roleChanges{
-				companyID:   companyID,
-				projectID:   projectID,
-				entityID:    entityID,
-				entityType:  iam.ServiceAccountsEntityName,
-				projectRole: &role,
-			},
-		},
-		"missing company ID": {
-			server: iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.ServiceAccountsEntityName),
-			roleChange: roleChanges{
-				companyID:   "",
-				projectID:   projectID,
-				entityID:    entityID,
-				entityType:  iam.ServiceAccountsEntityName,
-				projectRole: &role,
-			},
+	base := roleChanges{companyID: companyID, projectID: projectID}
+	with := func(entityType, entityID, environment, role string) roleChanges {
+		changes := base
+		changes.entityType, changes.entityID, changes.environmentName, changes.role = entityType, entityID, environment, role
+		return changes
+	}
 
-			err: true,
+	testCases := map[string]struct {
+		changes       roleChanges
+		fail          bool
+		expectedCalls []string
+		expectErr     bool
+	}{
+		"project role of a user": {
+			changes:       with(iam.UsersEntityName, "user-1", "", "maintainer"),
+			expectedCalls: []string{`POST /api/rbac/authz/principals/user-1/assign {"appliedToScopes":["/projects/project"],"id":"role-maintainer"}`},
 		},
-		"missing project ID": {
-			server: iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.ServiceAccountsEntityName),
-			roleChange: roleChanges{
-				companyID:   companyID,
-				projectID:   "",
-				entityID:    entityID,
-				entityType:  iam.ServiceAccountsEntityName,
-				projectRole: &role,
-			},
-			err: true,
+		"project role of a group": {
+			changes:       with(iam.GroupsEntityName, "group-1", "", "maintainer"),
+			expectedCalls: []string{`POST /api/rbac/authz/groups/group-1/assign {"appliedToScopes":["/projects/project"],"id":"role-maintainer"}`},
 		},
-		"missing entity ID": {
-			server: iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.ServiceAccountsEntityName),
-			roleChange: roleChanges{
-				companyID:   companyID,
-				projectID:   projectID,
-				entityID:    "",
-				entityType:  iam.ServiceAccountsEntityName,
-				projectRole: &role,
+		"project role of a service account replaces the previous one": {
+			changes: with(iam.ServiceAccountsEntityName, "client-1", "", "maintainer"),
+			expectedCalls: []string{
+				`POST /api/rbac/authz/principals/principal-1/assign {"appliedToScopes":["/projects/project"],"id":"role-maintainer"}`,
+				`POST /api/rbac/authz/principals/principal-1/unassign {"id":"a1"}`,
 			},
-			err: true,
+		},
+		"environment role": {
+			changes: with(iam.ServiceAccountsEntityName, "client-1", "dev", "reporter"),
+			expectedCalls: []string{
+				`POST /api/rbac/authz/principals/principal-1/assign {"appliedToScopes":["/projects/project/environments/dev"],"id":"role-reporter"}`,
+				`POST /api/rbac/authz/principals/principal-1/unassign {"id":"a2"}`,
+			},
 		},
 		"invalid project role": {
-			server: iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.ServiceAccountsEntityName),
-			roleChange: roleChanges{
-				companyID:   companyID,
-				projectID:   projectID,
-				entityID:    entityID,
-				entityType:  iam.ServiceAccountsEntityName,
-				projectRole: &wrongRole,
-			},
-			err: true,
+			changes:   with(iam.UsersEntityName, "user-1", "", "company-owner"),
+			expectErr: true,
 		},
 		"invalid environment role": {
-			server: iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.ServiceAccountsEntityName),
-			roleChange: roleChanges{
-				companyID:       companyID,
-				projectID:       projectID,
-				entityID:        entityID,
-				entityType:      iam.ServiceAccountsEntityName,
-				projectRole:     &role,
-				environmentName: "environment",
-				environmentRole: wrongRole,
-			},
-			err: true,
+			changes:   with(iam.UsersEntityName, "user-1", "dev", "wrong"),
+			expectErr: true,
 		},
-		"invalid body response": {
-			server: iam.ErrorTestServerForEditIAMRole(t, companyID, entityID),
-			err:    true,
+		"missing company": {
+			changes:   roleChanges{projectID: projectID, entityID: "user-1", entityType: iam.UsersEntityName, role: "developer"},
+			expectErr: true,
+		},
+		"missing project": {
+			changes:   roleChanges{companyID: companyID, entityID: "user-1", entityType: iam.UsersEntityName, role: "developer"},
+			expectErr: true,
+		},
+		"missing entity": {
+			changes:   with(iam.UsersEntityName, "", "", "developer"),
+			expectErr: true,
+		},
+		"error from backend": {
+			changes:   with(iam.UsersEntityName, "user-1", "", "developer"),
+			fail:      true,
+			expectErr: true,
 		},
 	}
 
 	for testName, testCase := range testCases {
 		t.Run(testName, func(t *testing.T) {
-			defer testCase.server.Close()
-			clientConfig := &client.Config{
-				Transport: http.DefaultTransport,
-				Host:      testCase.server.URL,
+			fake := iam.NewFakeRBAC(t, companyID)
+			fake.Principals = []iam.Principal{
+				{ID: "user-1"},
+				{ID: "principal-1", ClientID: "client-1", Roles: []iam.RoleAssignment{
+					{ID: "a1", Role: iam.BuiltInRole("developer"), AppliedToScopes: []string{iam.ProjectScope(projectID)}},
+					{ID: "a2", Role: iam.BuiltInRole("guest"), AppliedToScopes: []string{iam.EnvironmentScope(projectID, "dev")}},
+				}},
 			}
-			client, err := client.APIClientForConfig(clientConfig)
-			require.NoError(t, err)
-			err = editRoleForEntity(t.Context(), client, testCase.roleChange)
-			if testCase.err {
+			fake.Groups = []iam.Group{{ID: "group-1", Name: "devs"}}
+			fake.Fail = testCase.fail
+
+			err := editRoleForEntity(t.Context(), fake.Client(t), testCase.changes)
+			if testCase.expectErr {
 				assert.Error(t, err)
-			} else {
-				assert.NoError(t, err)
+				assert.Empty(t, fake.Calls)
+				return
 			}
+			require.NoError(t, err)
+			assert.Equal(t, testCase.expectedCalls, fake.Calls)
 		})
 	}
 }

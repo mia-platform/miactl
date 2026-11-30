@@ -18,7 +18,7 @@ package iam
 import (
 	"context"
 	"errors"
-	"fmt"
+	"io"
 
 	"github.com/spf13/cobra"
 
@@ -26,41 +26,26 @@ import (
 	"github.com/mia-platform/miactl/internal/clioptions"
 	"github.com/mia-platform/miactl/internal/iam"
 	"github.com/mia-platform/miactl/internal/printer"
-	"github.com/mia-platform/miactl/internal/util"
 )
 
 func ListCmd(options *clioptions.CLIOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "list",
-		Short: "List all IAM entity for a company",
-		Long: `A Company can have associated different entities for managing the roles, this command will list
-all of them noting the type and the current role associated with them`,
-
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			restConfig, err := options.ToRESTConfig()
-			cobra.CheckErr(err)
-			client, err := client.APIClientForConfig(restConfig)
-			cobra.CheckErr(err)
-
-			entityTypes := map[string]bool{
-				iam.GroupsEntityName:          options.ShowGroups,
-				iam.UsersEntityName:           options.ShowUsers,
-				iam.ServiceAccountsEntityName: options.ShowServiceAccounts,
-			}
-
-			return listAllIAMEntities(cmd.Context(), client, restConfig.CompanyID, entityTypes, options.Printer())
+		Short: "List the IAM entities of a company",
+		Long: `List the users, the groups or the service accounts of a company, with their company roles.
+The list of all the IAM entities together is not available with this Console version.`,
+		// the flags filtering the list of all the entities are gone: whatever is passed, it is not available
+		Args:               cobra.ArbitraryArgs,
+		DisableFlagParsing: true,
+		RunE: func(*cobra.Command, []string) error {
+			return iam.ErrNotAvailable
 		},
 	}
-
-	options.AddIAMListFlags(cmd.Flags())
-	cmd.MarkFlagsMutuallyExclusive("users", "groups", "serviceAccounts")
 
 	cmd.AddCommand(
 		listEntity(
 			options,
 			"users",
-			"List all users that have access to the company, directly or via a group",
 			"List all users that have access to the company, directly or via a group",
 			iam.UsersEntityName,
 		),
@@ -68,13 +53,11 @@ all of them noting the type and the current role associated with them`,
 			options,
 			"groups",
 			"List all groups that have access to the company",
-			"List all groups that have access to the company",
 			iam.GroupsEntityName,
 		),
 		listEntity(
 			options,
 			"serviceaccounts",
-			"List all service accounts that have access to the company",
 			"List all service accounts that have access to the company",
 			iam.ServiceAccountsEntityName,
 		),
@@ -83,82 +66,45 @@ all of them noting the type and the current role associated with them`,
 	return cmd
 }
 
-func listEntity(options *clioptions.CLIOptions, commandName, shortHelp, longHelp, entityName string) *cobra.Command {
+func listEntity(options *clioptions.CLIOptions, commandName, help, entityName string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   commandName,
-		Short: shortHelp,
-		Long:  longHelp,
-
+		Short: help,
+		Long:  help,
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			restConfig, err := options.ToRESTConfig()
 			cobra.CheckErr(err)
 			client, err := client.APIClientForConfig(restConfig)
 			cobra.CheckErr(err)
-
-			return listSpecificEntities(cmd.Context(), client, restConfig.CompanyID, entityName, options.Printer())
+			return listEntities(cmd.Context(), client, restConfig.CompanyID, entityName, options.ContinueToken, options.NextPage, options.Printer(), cmd.OutOrStdout())
 		},
 	}
 
+	options.AddContinueFlag(cmd.Flags())
+	cmd.MarkFlagsMutuallyExclusive("continue", "next")
 	return cmd
 }
 
-func listAllIAMEntities(ctx context.Context, client *client.APIClient, companyID string, entityTypes map[string]bool, p printer.IPrinter) error {
+func listEntities(ctx context.Context, client *client.APIClient, companyID, entityType, continueToken string, useNext bool, p printer.IPrinter, out io.Writer) error {
 	if len(companyID) == 0 {
 		return errors.New("missing company id, please set one with the flag or context")
 	}
-	resp, err := iam.ListAllIAMEntities(ctx, client, companyID, nil, entityTypes)
 
-	if err != nil {
-		return fmt.Errorf("error executing request: %w", err)
-	}
-
-	if err := resp.Error(); err != nil {
-		return err
-	}
-
-	rows, err := util.RowsForResources(resp, iam.RowForIAMIdentity)
-	if err != nil {
-		return err
-	}
-
-	p.Keys("ID", "Type", "Name", "Roles").
-		BulkRecords(rows...).
-		Print()
-	return nil
-}
-
-func listSpecificEntities(ctx context.Context, client *client.APIClient, companyID string, entityType string, p printer.IPrinter) error {
-	if len(companyID) == 0 {
-		return errors.New("missing company id, please set one with the flag or context")
-	}
-	response, err := iam.ListSpecificEntities(ctx, client, companyID, entityType)
-
-	if err != nil {
-		return fmt.Errorf("error executing request: %w", err)
-	}
-
-	if err := response.Error(); err != nil {
-		return err
-	}
-
-	var tableHeaders []string
-	var rows [][]string
+	var headers []string
 	switch entityType {
 	case iam.UsersEntityName:
-		tableHeaders = []string{"ID", "Name", "Email", "Roles", "Groups", "Last Login"}
-		rows, err = util.RowsForResources(response, iam.RowForUserIdentity)
+		headers = []string{"ID", "Name", "Email", "Roles", "Groups"}
 	case iam.GroupsEntityName:
-		tableHeaders = []string{"ID", "Name", "Roles", "Members"}
-		rows, err = util.RowsForResources(response, iam.RowForGroupIdentity)
+		headers = []string{"ID", "Name", "Roles", "Members"}
 	case iam.ServiceAccountsEntityName:
-		tableHeaders = []string{"ID", "Name", "Roles", "Last Login"}
-		rows, err = util.RowsForResources(response, iam.RowForServiceAccountIdentity)
+		headers = []string{"ID", "Name", "Roles"}
 	}
 
-	if err != nil {
-		return err
+	rowForPrincipal := iam.RowForUser
+	if entityType == iam.ServiceAccountsEntityName {
+		rowForPrincipal = iam.RowForServiceAccount
 	}
 
-	p.Keys(tableHeaders...).BulkRecords(rows...).Print()
-	return nil
+	return iam.ListPage(ctx, client, iam.Context{CompanyID: companyID}, entityType, continueToken, useNext, rowForPrincipal, iam.RowForGroup, headers, p, out)
 }

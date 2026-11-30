@@ -24,10 +24,7 @@ import (
 
 	"github.com/mia-platform/miactl/internal/client"
 	"github.com/mia-platform/miactl/internal/clioptions"
-)
-
-const (
-	removeServiceAccountTemplate = "/api/companies/%s/service-accounts/%s"
+	"github.com/mia-platform/miactl/internal/iam"
 )
 
 func RemoveCmd(options *clioptions.CLIOptions) *cobra.Command {
@@ -61,17 +58,7 @@ func removeCompanyServiceAccount(ctx context.Context, client *client.APIClient, 
 		return errors.New("the service account id is required")
 	}
 
-	request := client.
-		Delete().
-		APIPath(fmt.Sprintf(removeServiceAccountTemplate, companyID, serviceAccountID))
-
-	resp, err := request.Do(ctx)
-
-	if err != nil {
-		return err
-	}
-
-	if err := resp.Error(); err != nil {
+	if err := iam.DeleteServiceAccount(ctx, client, companyID, serviceAccountID); err != nil {
 		return err
 	}
 
