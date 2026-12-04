@@ -16,106 +16,67 @@
 package iam
 
 import (
-	"net/http"
-	"net/http/httptest"
+	"bytes"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/mia-platform/miactl/internal/client"
+	"github.com/mia-platform/miactl/internal/printer"
 )
 
-func TestListAllIAMEntitites(t *testing.T) {
-	companyID := "company-id"
-	projectID := "project-id"
-	testCases := map[string]struct {
-		server     *httptest.Server
-		projectIDs []string
-		expectErr  bool
-	}{
-		"list all entities in company": {
-			server: TestServerForCompanyIAMList(t, companyID),
-		},
-		"list all entities in project": {
-			server:     TestServerForProjectIAMList(t, companyID, projectID),
-			projectIDs: []string{projectID},
-		},
-		"test error for company": {
-			server:    ErrorTestServerForCompanyIAMList(t, companyID),
-			expectErr: true,
-		},
-		"test error for project": {
-			server:     ErrorTestServerForProjectIAMList(t, companyID, projectID),
-			projectIDs: []string{projectID},
-			expectErr:  true,
-		},
-	}
+type countingPrinter struct {
+	printer.NopPrinter
 
-	for testName, testCase := range testCases {
-		t.Run(testName, func(t *testing.T) {
-			config := &client.Config{
-				Transport: http.DefaultTransport,
-				Host:      testCase.server.URL,
-			}
-			client, err := client.APIClientForConfig(config)
-			require.NoError(t, err)
-
-			response, err := ListAllIAMEntities(t.Context(), client, companyID, testCase.projectIDs, nil)
-			require.NoError(t, err)
-			if testCase.expectErr {
-				assert.Error(t, response.Error())
-				return
-			}
-
-			assert.NoError(t, response.Error())
-		})
-	}
+	rows int
 }
 
-func TestSpecificIAMList(t *testing.T) {
-	companyID := "company-id"
-	testCases := map[string]struct {
-		server    *httptest.Server
-		iamType   string
-		expectErr bool
-	}{
-		"list users in company": {
-			server:  TestServerForCompanySpecificList(t, companyID, UsersEntityName),
-			iamType: UsersEntityName,
-		},
-		"list groups in company": {
-			server:  TestServerForCompanySpecificList(t, companyID, GroupsEntityName),
-			iamType: GroupsEntityName,
-		},
-		"list service accounts in company": {
-			server:  TestServerForCompanySpecificList(t, companyID, ServiceAccountsEntityName),
-			iamType: ServiceAccountsEntityName,
-		},
-		"test error for company": {
-			server:    ErrorTestServerForCompanyIAMList(t, companyID),
-			iamType:   UsersEntityName,
-			expectErr: true,
-		},
+func (p *countingPrinter) Keys(...string) printer.IPrinter { return p }
+
+func (p *countingPrinter) BulkRecords(rows ...[]string) printer.IPrinter {
+	p.rows += len(rows)
+	return p
+}
+
+func TestListPageNext(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+
+	fake := NewFakeRBAC(t, "company-id")
+	for i := range 2*PageSize + 1 {
+		fake.Principals = append(fake.Principals, Principal{ID: fmt.Sprintf("user-%d", i)})
+	}
+	c := fake.Client(t)
+	iamCtx := Context{CompanyID: "company-id"}
+
+	list := func(useNext bool) (int, string, error) {
+		p := &countingPrinter{}
+		out := &bytes.Buffer{}
+		err := ListPage(t.Context(), c, iamCtx, UsersEntityName, "", useNext, RowForUser, RowForGroup, nil, p, out)
+		return p.rows, out.String(), err
 	}
 
-	for testName, testCase := range testCases {
-		t.Run(testName, func(t *testing.T) {
-			config := &client.Config{
-				Transport: http.DefaultTransport,
-				Host:      testCase.server.URL,
-			}
-			client, err := client.APIClientForConfig(config)
-			require.NoError(t, err)
+	_, _, err := list(true)
+	require.ErrorContains(t, err, "no next page", "nothing saved yet")
 
-			response, err := ListSpecificEntities(t.Context(), client, companyID, testCase.iamType)
-			require.NoError(t, err)
-			if testCase.expectErr {
-				assert.Error(t, response.Error())
-				return
-			}
+	rows, out, err := list(false)
+	require.NoError(t, err)
+	assert.Equal(t, PageSize, rows)
+	assert.Contains(t, out, "--next")
 
-			assert.NoError(t, response.Error())
-		})
-	}
+	// the saved token is per company, project and entity: another list does not see it
+	err = ListPage(t.Context(), c, iamCtx, GroupsEntityName, "", true, RowForUser, RowForGroup, nil, &countingPrinter{}, &bytes.Buffer{})
+	require.ErrorContains(t, err, "no next page")
+
+	rows, _, err = list(true)
+	require.NoError(t, err)
+	assert.Equal(t, PageSize, rows)
+
+	rows, out, err = list(true)
+	require.NoError(t, err)
+	assert.Equal(t, 1, rows)
+	assert.NotContains(t, out, "--next")
+
+	_, _, err = list(true)
+	require.ErrorContains(t, err, "no next page", "the last page clears the saved token")
 }

@@ -19,9 +19,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mia-platform/miactl/internal/clioptions"
-	"github.com/mia-platform/miactl/internal/cmd/company/iam/group"
 	"github.com/mia-platform/miactl/internal/cmd/company/iam/serviceaccount"
-	"github.com/mia-platform/miactl/internal/cmd/company/iam/user"
+	"github.com/mia-platform/miactl/internal/iam"
 )
 
 func RemoveCmd(options *clioptions.CLIOptions) *cobra.Command {
@@ -33,9 +32,9 @@ from the company selected via the flag or context`,
 	}
 
 	cmd.AddCommand(
-		user.RemoveCmd(options),
-		group.RemoveCmd(options),
-		group.RemoveMemberCmd(options),
+		iam.NotAvailableCmd("user", "Remove a user from a company"),
+		iam.NotAvailableCmd("group", "Remove a group from a company"),
+		iam.NotAvailableCmd("group-member", "Remove one or more users from a group"),
 		serviceaccount.RemoveCmd(options),
 	)
 

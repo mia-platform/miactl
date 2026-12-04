@@ -56,12 +56,6 @@ type CLIOptions struct {
 	EnvironmentIAMRole string
 	EntityID           string
 
-	UserEmail                 string
-	KeepUserGroupMemeberships bool
-
-	UserEmails []string
-	UserIDs    []string
-
 	Page int
 
 	ServiceAccountID string
@@ -97,6 +91,8 @@ type CLIOptions struct {
 	ShowUsers           bool
 	ShowGroups          bool
 	ShowServiceAccounts bool
+	ContinueToken       string
+	NextPage            bool
 
 	ResolveExtensionsDetails bool
 
@@ -194,16 +190,11 @@ func (o *CLIOptions) AddJWTServiceAccountFlags(flags *pflag.FlagSet) {
 
 func (o *CLIOptions) AddEditServiceAccountFlags(flags *pflag.FlagSet) {
 	flags.StringVarP(&o.IAMRole, "role", "r", "", "the new company role for the service account")
-	flags.StringVar(&o.ServiceAccountID, "service-account-id", "", "the service account id to edit")
+	flags.StringVar(&o.ServiceAccountID, "service-account-id", "", "the client id of the service account to edit")
 }
 
 func (o *CLIOptions) AddRemoveServiceAccountFlags(flags *pflag.FlagSet) {
-	flags.StringVar(&o.ServiceAccountID, "service-account-id", "", "the service account id to remove")
-}
-
-func (o *CLIOptions) AddNewUserFlags(flags *pflag.FlagSet) {
-	flags.StringVarP(&o.IAMRole, "role", "r", "", "the company role of the user")
-	flags.StringVar(&o.UserEmail, "email", "", "the email of the user to add")
+	flags.StringVar(&o.ServiceAccountID, "service-account-id", "", "the client id of the service account to remove")
 }
 
 func (o *CLIOptions) AddEditUserFlags(flags *pflag.FlagSet) {
@@ -211,32 +202,9 @@ func (o *CLIOptions) AddEditUserFlags(flags *pflag.FlagSet) {
 	flags.StringVar(&o.EntityID, "user-id", "", "the user id to edit")
 }
 
-func (o *CLIOptions) AddRemoveUserFlags(flags *pflag.FlagSet) {
-	flags.StringVar(&o.EntityID, "user-id", "", "the user id to remove")
-	flags.BoolVar(&o.KeepUserGroupMemeberships, "no-include-groups", false, "keep the user membership in the company groups")
-}
-
-func (o *CLIOptions) CreateNewGroupFlags(flags *pflag.FlagSet) {
-	flags.StringVarP(&o.IAMRole, "role", "r", "", "the company role of the group")
-}
-
-func (o *CLIOptions) AddNewMembersToGroupFlags(flags *pflag.FlagSet) {
-	flags.StringSliceVar(&o.UserEmails, "user-email", []string{}, "the list of user email to add to the group")
-	flags.StringVar(&o.EntityID, "group-id", "", "the group id where to add the users")
-}
-
 func (o *CLIOptions) AddEditGroupFlags(flags *pflag.FlagSet) {
 	flags.StringVarP(&o.IAMRole, "role", "r", "", "the new company role for the group")
 	flags.StringVar(&o.EntityID, "group-id", "", "the group id to edit")
-}
-
-func (o *CLIOptions) AddRemoveGroupFlags(flags *pflag.FlagSet) {
-	flags.StringVar(&o.EntityID, "group-id", "", "the group id to remove")
-}
-
-func (o *CLIOptions) AddRemoveMembersFromGroupFlags(flags *pflag.FlagSet) {
-	flags.StringSliceVar(&o.UserIDs, "user-id", []string{}, "the list of user id to remove to the group")
-	flags.StringVar(&o.EntityID, "group-id", "", "the group id where to remove the users")
 }
 
 func (o *CLIOptions) AddMarketplaceApplyFlags(cmd *cobra.Command) {
@@ -311,6 +279,12 @@ func (o *CLIOptions) AddIAMListFlags(flags *pflag.FlagSet) {
 	flags.BoolVar(&o.ShowUsers, "users", false, "Filter IAM entities to show only users. Mutally exclusive with groups and serviceAccounts")
 	flags.BoolVar(&o.ShowGroups, "groups", false, "Filter IAM entities to show only groups. Mutally exclusive with users and serviceAccounts")
 	flags.BoolVar(&o.ShowServiceAccounts, "serviceAccounts", false, "Filter IAM entities to show only service accounts. Mutally exclusive with users and groups")
+	o.AddContinueFlag(flags)
+}
+
+func (o *CLIOptions) AddContinueFlag(flags *pflag.FlagSet) {
+	flags.StringVar(&o.ContinueToken, "continue", "", "the token returned by the previous call, to list the next page")
+	flags.BoolVar(&o.NextPage, "next", false, "list the next page of the previous call, using its saved token")
 }
 
 func (o *CLIOptions) AddEditCompanyIAMFlags(flags *pflag.FlagSet) {

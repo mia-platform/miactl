@@ -15,7 +15,14 @@
 
 package iam
 
-import "github.com/mia-platform/miactl/internal/resources"
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/mia-platform/miactl/internal/client"
+	"github.com/mia-platform/miactl/internal/iam"
+)
 
 type roleChanges struct {
 	companyID       string
@@ -23,30 +30,34 @@ type roleChanges struct {
 	entityID        string
 	entityType      string
 	environmentName string
-	environmentRole string
-	projectRole     *string
+	// the new role, or empty to remove it
+	role string
 }
 
-func payloadForChanges(changes roleChanges) resources.EditIAMRole {
-	projectRoles := resources.EditProjectRole{
-		ProjectID: changes.projectID,
+// applyRoleChanges replaces the role of the entity on the project, or on its environment if any
+func applyRoleChanges(ctx context.Context, client *client.APIClient, changes roleChanges) error {
+	if len(changes.companyID) == 0 {
+		return errors.New("missing company id, please set one with the flag or context")
 	}
 
-	if changes.projectRole != nil {
-		role := resources.IAMRole(*changes.projectRole)
-		projectRoles.Role = &role
+	if len(changes.projectID) == 0 {
+		return errors.New("missing project id, please set one with the flag or context")
 	}
 
+	if len(changes.entityID) == 0 {
+		return errors.New("missing entity id, please set one with the flag")
+	}
+
+	scope := iam.ProjectScope(changes.projectID)
 	if len(changes.environmentName) > 0 {
-		projectRoles.EnvironmentsRole = []resources.EditEnvironmentRole{
-			{
-				EnvironmentID: changes.environmentName,
-				Role:          resources.IAMRole(changes.environmentRole),
-			},
-		}
+		scope = iam.EnvironmentScope(changes.projectID, changes.environmentName)
 	}
 
-	return resources.EditIAMRole{
-		ProjectsRole: []resources.EditProjectRole{projectRoles},
+	iamCtx := iam.Context{CompanyID: changes.companyID, ProjectID: changes.projectID}
+	if err := iam.EditRole(ctx, client, iamCtx, changes.entityType, changes.entityID, scope, changes.role); err != nil {
+		return err
 	}
+
+	fmt.Printf("%s %s role successfully updated\n", changes.entityType, changes.entityID)
+	return nil
 }
