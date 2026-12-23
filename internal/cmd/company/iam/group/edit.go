@@ -70,16 +70,7 @@ func editCompanyGroup(ctx context.Context, client *client.APIClient, companyID, 
 		return errors.New("the group id is required")
 	}
 
-	payload := resources.EditIAMRole{
-		Role: role,
-	}
-
-	resp, err := iam.EditIAMResourceRole(ctx, client, companyID, groupID, iam.GroupsEntityName, payload)
-	if err != nil {
-		return err
-	}
-
-	if err := resp.Error(); err != nil {
+	if err := iam.EditRole(ctx, client, iam.Context{CompanyID: companyID}, iam.GroupsEntityName, groupID, iam.CompanyScope, string(role)); err != nil {
 		return err
 	}
 

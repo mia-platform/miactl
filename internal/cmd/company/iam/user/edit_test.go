@@ -16,85 +16,68 @@
 package user
 
 import (
-	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/mia-platform/miactl/internal/client"
 	"github.com/mia-platform/miactl/internal/iam"
 	"github.com/mia-platform/miactl/internal/resources"
 )
 
 func TestEditUser(t *testing.T) {
 	companyID := "company-id"
-	entityID := "000000000000000000000001"
+	entityID := "entity-1"
 	testCases := map[string]struct {
-		server    *httptest.Server
 		companyID string
 		role      resources.IAMRole
-		userID    string
+		entityID  string
+		fail      bool
 		expectErr bool
 	}{
-		"edit user": {
-			server:    iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.UsersEntityName),
+		"edit role": {
 			companyID: companyID,
 			role:      resources.IAMRoleGuest,
-			userID:    entityID,
+			entityID:  entityID,
 		},
 		"missing company": {
-			server:    iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.UsersEntityName),
-			companyID: "",
 			role:      resources.IAMRoleGuest,
-			userID:    entityID,
+			entityID:  entityID,
 			expectErr: true,
 		},
-		"missing user id": {
-			server:    iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.UsersEntityName),
+		"missing id": {
 			companyID: companyID,
 			role:      resources.IAMRoleGuest,
-			userID:    "",
 			expectErr: true,
 		},
 		"wrong role": {
-			server:    iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.UsersEntityName),
-			companyID: "",
+			companyID: companyID,
 			role:      resources.IAMRole("example"),
-			userID:    entityID,
+			entityID:  entityID,
 			expectErr: true,
 		},
 		"error from backend": {
-			server:    iam.ErrorTestServerForEditIAMRole(t, companyID, entityID),
 			companyID: companyID,
 			role:      resources.IAMRoleCompanyOwner,
-			userID:    entityID,
+			entityID:  entityID,
+			fail:      true,
 			expectErr: true,
 		},
 	}
 
 	for testName, testCase := range testCases {
 		t.Run(testName, func(t *testing.T) {
-			server := testCase.server
-			defer server.Close()
-			client, err := client.APIClientForConfig(&client.Config{
-				Host: server.URL,
-			})
-			require.NoError(t, err)
-			err = editCompanyUser(
-				t.Context(),
-				client,
-				testCase.companyID,
-				testCase.userID,
-				testCase.role,
-			)
-
-			switch testCase.expectErr {
-			case true:
+			fake := iam.NewFakeRBAC(t, companyID)
+			fake.Principals = []iam.Principal{{ID: entityID}}
+			fake.Fail = testCase.fail
+			err := editCompanyUser(t.Context(), fake.Client(t), testCase.companyID, testCase.entityID, testCase.role)
+			if testCase.expectErr {
 				assert.Error(t, err)
-			default:
-				assert.NoError(t, err)
+				assert.Empty(t, fake.Calls)
+				return
 			}
+			require.NoError(t, err)
+			assert.Equal(t, []string{`POST /api/rbac/authz/principals/entity-1/assign {"appliedToScopes":["/"],"id":"role-guest"}`}, fake.Calls)
 		})
 	}
 }

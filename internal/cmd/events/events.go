@@ -45,7 +45,7 @@ func Command(o *clioptions.CLIOptions) *cobra.Command {
 			cobra.CheckErr(err)
 			client, err := client.APIClientForConfig(restConfig)
 			cobra.CheckErr(err)
-			return printEventsList(cmd.Context(), client, restConfig.ProjectID, restConfig.Environment, args[1], o.Printer())
+			return printEventsList(cmd.Context(), client, restConfig.ProjectID, restConfig.Environment, args[0], o.Printer())
 		},
 	}
 	return cmd

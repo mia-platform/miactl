@@ -16,85 +16,68 @@
 package serviceaccount
 
 import (
-	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/mia-platform/miactl/internal/client"
 	"github.com/mia-platform/miactl/internal/iam"
 	"github.com/mia-platform/miactl/internal/resources"
 )
 
 func TestEditServiceAccount(t *testing.T) {
 	companyID := "company-id"
-	entityID := "000000000000000000000001"
+	entityID := "entity-1"
 	testCases := map[string]struct {
-		server           *httptest.Server
-		companyID        string
-		role             resources.IAMRole
-		serviceAccountID string
-		expectErr        bool
+		companyID string
+		role      resources.IAMRole
+		entityID  string
+		fail      bool
+		expectErr bool
 	}{
-		"edit service account": {
-			server:           iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.ServiceAccountsEntityName),
-			companyID:        companyID,
-			role:             resources.IAMRoleGuest,
-			serviceAccountID: entityID,
+		"edit role": {
+			companyID: companyID,
+			role:      resources.IAMRoleGuest,
+			entityID:  entityID,
 		},
 		"missing company": {
-			server:           iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.ServiceAccountsEntityName),
-			companyID:        "",
-			role:             resources.IAMRoleGuest,
-			serviceAccountID: entityID,
-			expectErr:        true,
+			role:      resources.IAMRoleGuest,
+			entityID:  entityID,
+			expectErr: true,
 		},
-		"missing service account id": {
-			server:           iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.ServiceAccountsEntityName),
-			companyID:        companyID,
-			role:             resources.IAMRoleGuest,
-			serviceAccountID: "",
-			expectErr:        true,
+		"missing id": {
+			companyID: companyID,
+			role:      resources.IAMRoleGuest,
+			expectErr: true,
 		},
 		"wrong role": {
-			server:           iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.ServiceAccountsEntityName),
-			companyID:        "",
-			role:             resources.IAMRole("example"),
-			serviceAccountID: entityID,
-			expectErr:        true,
+			companyID: companyID,
+			role:      resources.IAMRole("example"),
+			entityID:  entityID,
+			expectErr: true,
 		},
 		"error from backend": {
-			server:           iam.ErrorTestServerForEditIAMRole(t, companyID, entityID),
-			companyID:        companyID,
-			role:             resources.IAMRoleCompanyOwner,
-			serviceAccountID: entityID,
-			expectErr:        true,
+			companyID: companyID,
+			role:      resources.IAMRoleCompanyOwner,
+			entityID:  entityID,
+			fail:      true,
+			expectErr: true,
 		},
 	}
 
 	for testName, testCase := range testCases {
 		t.Run(testName, func(t *testing.T) {
-			server := testCase.server
-			defer server.Close()
-			client, err := client.APIClientForConfig(&client.Config{
-				Host: server.URL,
-			})
-			require.NoError(t, err)
-			err = editCompanyServiceAccount(
-				t.Context(),
-				client,
-				testCase.companyID,
-				testCase.serviceAccountID,
-				testCase.role,
-			)
-
-			switch testCase.expectErr {
-			case true:
+			fake := iam.NewFakeRBAC(t, companyID)
+			fake.Principals = []iam.Principal{{ID: "principal-1", ClientID: entityID}}
+			fake.Fail = testCase.fail
+			err := editCompanyServiceAccount(t.Context(), fake.Client(t), testCase.companyID, testCase.entityID, testCase.role)
+			if testCase.expectErr {
 				assert.Error(t, err)
-			default:
-				assert.NoError(t, err)
+				assert.Empty(t, fake.Calls)
+				return
 			}
+			require.NoError(t, err)
+			assert.Equal(t, []string{`POST /api/rbac/authz/principals/principal-1/assign {"appliedToScopes":["/"],"id":"role-guest"}`}, fake.Calls)
 		})
 	}
 }

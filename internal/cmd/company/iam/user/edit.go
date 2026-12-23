@@ -70,17 +70,7 @@ func editCompanyUser(ctx context.Context, client *client.APIClient, companyID, u
 		return errors.New("the user id is required")
 	}
 
-	payload := resources.EditIAMRole{
-		Role: role,
-	}
-
-	resp, err := iam.EditIAMResourceRole(ctx, client, companyID, userID, iam.UsersEntityName, payload)
-
-	if err != nil {
-		return err
-	}
-
-	if err := resp.Error(); err != nil {
+	if err := iam.EditRole(ctx, client, iam.Context{CompanyID: companyID}, iam.UsersEntityName, userID, iam.CompanyScope, string(role)); err != nil {
 		return err
 	}
 

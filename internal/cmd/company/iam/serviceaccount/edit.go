@@ -70,16 +70,7 @@ func editCompanyServiceAccount(ctx context.Context, client *client.APIClient, co
 		return errors.New("the service account id is required")
 	}
 
-	payload := resources.EditIAMRole{
-		Role: role,
-	}
-
-	resp, err := iam.EditIAMResourceRole(ctx, client, companyID, serviceAccountID, iam.ServiceAccountsEntityName, payload)
-	if err != nil {
-		return err
-	}
-
-	if err := resp.Error(); err != nil {
+	if err := iam.EditRole(ctx, client, iam.Context{CompanyID: companyID}, iam.ServiceAccountsEntityName, serviceAccountID, iam.CompanyScope, string(role)); err != nil {
 		return err
 	}
 

@@ -17,281 +17,75 @@ package iam
 
 import (
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
-
-	"github.com/mia-platform/miactl/internal/resources"
 )
 
-func TestRowForIAMIdentity(t *testing.T) {
-	testCases := map[string]struct {
-		identity    resources.IAMIdentity
-		expectedRow []string
-	}{
-		"group IAM identity": {
-			identity: resources.IAMIdentity{
-				ID:    "identity-id",
-				Name:  "identity name",
-				Type:  GroupsEntityName,
-				Roles: []string{"company-owner", "guest"},
-			},
-			expectedRow: []string{"identity-id", "Group", "identity name", "Company Owner, Guest"},
-		},
-		"user account IAM identity": {
-			identity: resources.IAMIdentity{
-				ID:    "identity-id",
-				Name:  "identity name",
-				Type:  ServiceAccountsEntityName,
-				Roles: []string{"developer"},
-			},
-			expectedRow: []string{"identity-id", "Service Account", "identity name", "Developer"},
-		},
-		"user IAM identity": {
-			identity: resources.IAMIdentity{
-				ID:    "identity-id",
-				Name:  "identity name",
-				Type:  UsersEntityName,
-				Roles: []string{"developer"},
-			},
-			expectedRow: []string{"identity-id", "User", "identity name", "Developer"},
-		},
-	}
+func TestRows(t *testing.T) {
+	customRole := Role{ID: "role-custom", Name: customRolePrefix + "auditor", Title: "Auditor"}
 
-	for name, testCase := range testCases {
-		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, testCase.expectedRow, RowForIAMIdentity(testCase.identity))
-		})
+	user := Principal{
+		ID:    "user-1",
+		Name:  "John Doe",
+		Email: "john@example.com",
+		Roles: []RoleAssignment{
+			{ID: "a1", Role: BuiltInRole("guest"), AppliedToScopes: []string{CompanyScope}},
+			{ID: "a2", Role: customRole},
+			{ID: "a3", Role: BuiltInRole("project-admin"), AppliedToScopes: []string{CompanyScope}},
+			{ID: "a4", Role: BuiltInRole("company-owner"), GroupID: "group-1"},
+		},
+		Groups: []GroupRef{{ID: "group-1", Name: builtInGroupPrefix + "admins"}, {ID: "group-2", Name: "devs", Title: "Developers"}},
 	}
+	assert.Equal(t,
+		[]string{"user-1", "John Doe", "john@example.com", "Project Administrator, Guest, Auditor", "admins, Developers"},
+		RowForUser(user))
+	assert.Equal(t,
+		[]string{"user-2", "jdoe", "-", "-", "-"},
+		RowForUser(Principal{ID: "user-2", PreferredUsername: "jdoe"}))
+
+	serviceAccount := Principal{ID: "principal-1", ClientID: "client-1", ClientName: "deployer", Roles: []RoleAssignment{
+		{ID: "a1", Role: BuiltInRole("developer"), AppliedToScopes: []string{CompanyScope}},
+	}}
+	assert.Equal(t, []string{"client-1", "deployer", "Developer"}, RowForServiceAccount(serviceAccount))
+
+	group := Group{ID: "group-1", Name: builtInGroupPrefix + "admins", MembersCount: 3, Roles: []RoleAssignment{
+		{ID: "a1", Role: BuiltInRole("company-owner"), AppliedToScopes: []string{CompanyScope}},
+	}}
+	assert.Equal(t, []string{"group-1", "admins", "Company Owner", "3"}, RowForGroup(group))
 }
 
-func TestRowForProjectIAMIdentity(t *testing.T) {
-	projectID := "000000000000000000000001"
+func TestProjectRows(t *testing.T) {
+	projectID := "project-id"
+	assignments := []RoleAssignment{
+		{ID: "a1", Role: BuiltInRole("developer"), AppliedToScopes: []string{CompanyScope}},
+		{ID: "a2", Role: BuiltInRole("maintainer"), AppliedToScopes: []string{ProjectScope(projectID), EnvironmentScope(projectID, "prod")}},
+		{ID: "a3", Role: BuiltInRole("guest"), AppliedToScopes: []string{EnvironmentScope(projectID, "dev")}},
+		{ID: "a4", Role: BuiltInRole("guest"), AppliedToScopes: []string{EnvironmentScope("other-project", "dev")}},
+	}
+
 	testCases := map[string]struct {
-		identity    resources.IAMIdentity
-		expectedRow []string
+		row      []string
+		expected []string
 	}{
-		"IAM identity without project roles": {
-			identity: resources.IAMIdentity{
-				ID:    "identity-id",
-				Name:  "identity name",
-				Type:  GroupsEntityName,
-				Roles: []string{"company-owner", "guest"},
-			},
-			expectedRow: []string{"identity-id", "Group", "identity name", "Company Owner (inherited)", ""},
+		"user with its own project role, higher than the company one": {
+			row:      RowForProjectPrincipal(projectID, UsersEntityName)(Principal{ID: "user-1", Email: "john@example.com", Roles: assignments}),
+			expected: []string{"user-1", "User", "john@example.com", "Maintainer", "dev=Maintainer (inherited) prod=Maintainer"},
 		},
-		"IAM identity with project role": {
-			identity: resources.IAMIdentity{
-				ID:    "identity-id",
-				Name:  "identity name",
-				Type:  ServiceAccountsEntityName,
-				Roles: []string{"developer"},
-				ProjectsRole: []resources.ProjectRole{
-					{
-						ID:    projectID,
-						Roles: []string{"guest"},
-					},
-				},
-			},
-			expectedRow: []string{"identity-id", "Service Account", "identity name", "Guest", ""},
+		"service account inheriting the company role": {
+			row: RowForProjectPrincipal(projectID, ServiceAccountsEntityName)(Principal{ID: "principal-1", ClientID: "client-1", Roles: []RoleAssignment{
+				{ID: "a1", Role: BuiltInRole("developer"), AppliedToScopes: []string{CompanyScope}},
+			}}),
+			expected: []string{"client-1", "Service Account", "client-1", "Developer (inherited)", ""},
 		},
-		"IAM identity with empty project role": {
-			identity: resources.IAMIdentity{
-				ID:    "identity-id",
-				Name:  "identity name",
-				Type:  UsersEntityName,
-				Roles: []string{"developer"},
-				ProjectsRole: []resources.ProjectRole{
-					{
-						ID:    projectID,
-						Roles: []string{},
-					},
-				},
-			},
-			expectedRow: []string{"identity-id", "User", "identity name", "Developer (inherited)", ""},
-		},
-		"IAM with other projects access": {
-			identity: resources.IAMIdentity{
-				ID:    "identity-id",
-				Name:  "identity name",
-				Type:  UsersEntityName,
-				Roles: []string{"developer"},
-				ProjectsRole: []resources.ProjectRole{
-					{
-						ID:    "other-id",
-						Roles: []string{"guest"},
-					},
-				},
-			},
-			expectedRow: []string{"identity-id", "User", "identity name", "Developer (inherited)", ""},
-		},
-		"IAM with environment specific access": {
-			identity: resources.IAMIdentity{
-				ID:    "identity-id",
-				Name:  "identity name",
-				Type:  UsersEntityName,
-				Roles: []string{"developer"},
-				ProjectsRole: []resources.ProjectRole{
-					{
-						ID:    "other-id",
-						Roles: []string{"guest"},
-						Environments: []resources.EnvironmentRole{
-							{
-								ID:    "envId",
-								Roles: []string{"developer"},
-							},
-						},
-					},
-				},
-			},
-			expectedRow: []string{"identity-id", "User", "identity name", "Developer (inherited)", "envId=Developer"},
+		"group without roles": {
+			row:      RowForProjectGroup(projectID)(Group{ID: "group-1", Name: "devs"}),
+			expected: []string{"group-1", "Group", "devs", "", ""},
 		},
 	}
 
-	for name, testCase := range testCases {
-		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, testCase.expectedRow, RowForProjectIAMIdentity(projectID)(testCase.identity))
-		})
-	}
-}
-
-func TestRowForUserIdentity(t *testing.T) {
-	testCases := map[string]struct {
-		identity    resources.UserIdentity
-		expectedRow []string
-	}{
-		"user with role": {
-			identity: resources.UserIdentity{
-				ID:        "identity-id",
-				Email:     "user@example.com",
-				FullName:  "identity name",
-				Roles:     []string{"company-owner", "guest"},
-				LastLogin: time.Now(),
-			},
-			expectedRow: []string{"identity-id", "identity name", "user@example.com", "Company Owner, Guest", "-", "0s"},
-		},
-		"user with groups": {
-			identity: resources.UserIdentity{
-				ID:       "identity-id",
-				Email:    "user@example.com",
-				FullName: "identity name",
-				Groups: []resources.GroupIdentity{
-					{
-						Name: "group name",
-						Role: "guest",
-					},
-				},
-				LastLogin: time.Now(),
-			},
-			expectedRow: []string{"identity-id", "identity name", "user@example.com", "-", "group name", "0s"},
-		},
-		"user with both": {
-			identity: resources.UserIdentity{
-				ID:       "identity-id",
-				Email:    "user@example.com",
-				FullName: "identity name",
-				Roles:    []string{"company-owner"},
-				Groups: []resources.GroupIdentity{
-					{
-						Name: "group name",
-						Role: "guest",
-					},
-					{
-						Name: "group name2",
-						Role: "guest",
-					},
-				},
-				LastLogin: time.Now(),
-			},
-			expectedRow: []string{"identity-id", "identity name", "user@example.com", "Company Owner", "group name, group name2", "0s"},
-		},
-	}
-
-	for name, testCase := range testCases {
-		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, testCase.expectedRow, RowForUserIdentity(testCase.identity))
-		})
-	}
-}
-
-func TestRowForGroupIdentity(t *testing.T) {
-	testCases := map[string]struct {
-		identity    resources.GroupIdentity
-		expectedRow []string
-	}{
-		"group without users": {
-			identity: resources.GroupIdentity{
-				ID:   "identity-id",
-				Name: "identity name",
-				Role: "guest",
-			},
-			expectedRow: []string{"identity-id", "identity name", "Guest", "-"},
-		},
-		"group without one user": {
-			identity: resources.GroupIdentity{
-				ID:   "identity-id",
-				Name: "identity name",
-				Role: "project-admin",
-				Members: []resources.UserIdentity{
-					{
-						Name: "user name",
-					},
-				},
-			},
-			expectedRow: []string{"identity-id", "identity name", "Project Administrator", "user name"},
-		},
-		"group without more users": {
-			identity: resources.GroupIdentity{
-				ID:   "identity-id",
-				Name: "identity name",
-				Role: "guest",
-				Members: []resources.UserIdentity{
-					{
-						Name: "user name",
-					},
-					{
-						Name: "name user",
-					},
-				},
-			},
-			expectedRow: []string{"identity-id", "identity name", "Guest", "user name, name user"},
-		},
-	}
-
-	for name, testCase := range testCases {
-		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, testCase.expectedRow, RowForGroupIdentity(testCase.identity))
-		})
-	}
-}
-
-func TestRowForServiceAccountIdentity(t *testing.T) {
-	testCases := map[string]struct {
-		identity    resources.ServiceAccountIdentity
-		expectedRow []string
-	}{
-		"base service account": {
-			identity: resources.ServiceAccountIdentity{
-				ID:        "identity-id",
-				Name:      "identity name",
-				Roles:     []string{"guest"},
-				LastLogin: time.Now(),
-			},
-			expectedRow: []string{"identity-id", "identity name", "Guest", "0s"},
-		},
-		"service account without login and with multiple roles": {
-			identity: resources.ServiceAccountIdentity{
-				ID:    "identity-id",
-				Name:  "identity name",
-				Roles: []string{"guest, developer"},
-			},
-			expectedRow: []string{"identity-id", "identity name", "Guest, Developer", "-"},
-		},
-	}
-
-	for name, testCase := range testCases {
-		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, testCase.expectedRow, RowForServiceAccountIdentity(testCase.identity))
+	for testName, testCase := range testCases {
+		t.Run(testName, func(t *testing.T) {
+			assert.Equal(t, testCase.expected, testCase.row)
 		})
 	}
 }

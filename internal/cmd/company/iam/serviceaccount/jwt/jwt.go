@@ -33,14 +33,14 @@ import (
 
 	"github.com/mia-platform/miactl/internal/client"
 	"github.com/mia-platform/miactl/internal/clioptions"
+	"github.com/mia-platform/miactl/internal/iam"
 	"github.com/mia-platform/miactl/internal/resources"
 )
 
 const (
-	rsaKeyBytes                            = 4096
-	companyServiceAccountsEndpointTemplate = "/api/companies/%s/service-accounts"
-	defaultJSONType                        = "service_account"
-	defaultKeyID                           = "miactl"
+	rsaKeyBytes     = 4096
+	defaultJSONType = "service_account"
+	defaultKeyID    = "miactl"
 )
 
 func ServiceAccountCmd(options *clioptions.CLIOptions) *cobra.Command {
@@ -60,11 +60,13 @@ service account is created on the company.`,
 			client, err := client.APIClientForConfig(restConfig)
 			cobra.CheckErr(err)
 			credentials, err := createJWTServiceAccount(cmd.Context(), client, serviceAccountName, restConfig.CompanyID, resources.IAMRole(options.IAMRole))
-			if err != nil {
-				return err
+			// the private key exists only here: the credentials are saved even if the role could not be assigned
+			if credentials != nil {
+				if saveErr := saveCredentialsIfNeeded(credentials, options.OutputPath, cmd.OutOrStdout()); saveErr != nil {
+					return errors.Join(err, saveErr)
+				}
 			}
-
-			return saveCredentialsIfNeeded(credentials, options.OutputPath, cmd.OutOrStdout())
+			return err
 		},
 	}
 
@@ -100,28 +102,9 @@ func createJWTServiceAccount(ctx context.Context, client *client.APIClient, name
 		return nil, err
 	}
 
-	payload := requestFromKey(name, role, key)
-	body, err := resources.EncodeResourceToJSON(payload)
+	jwks := map[string][]*resources.PublicKey{"keys": {publicKeyFromKey(key)}}
+	clientID, err := iam.RegisterServiceAccount(ctx, client, companyID, name, jwks)
 	if err != nil {
-		return nil, fmt.Errorf("failed to encode request body: %w", err)
-	}
-
-	resp, err := client.
-		Post().
-		APIPath(fmt.Sprintf(companyServiceAccountsEndpointTemplate, companyID)).
-		Body(body).
-		Do(ctx)
-
-	if err != nil {
-		return nil, err
-	}
-
-	if err := resp.Error(); err != nil {
-		return nil, err
-	}
-
-	response := new(resources.ServiceAccount)
-	if err := resp.ParseResponse(response); err != nil {
 		return nil, err
 	}
 
@@ -137,12 +120,17 @@ func createJWTServiceAccount(ctx context.Context, client *client.APIClient, name
 		},
 	)
 
-	return &resources.JWTServiceAccountJSON{
+	credentials := &resources.JWTServiceAccountJSON{
 		Type:           defaultJSONType,
 		KeyID:          defaultKeyID,
 		PrivateKeyData: base64.StdEncoding.EncodeToString(pemData),
-		ClientID:       response.ClientID,
-	}, nil
+		ClientID:       clientID,
+	}
+
+	if err := iam.EditRole(ctx, client, iam.Context{CompanyID: companyID}, iam.ServiceAccountsEntityName, clientID, iam.CompanyScope, string(role)); err != nil {
+		return credentials, fmt.Errorf("service account %s created, but its role could not be assigned: %w", clientID, err)
+	}
+	return credentials, nil
 }
 
 func saveCredentialsIfNeeded(credentials *resources.JWTServiceAccountJSON, outputPath string, stdout io.Writer) error {
@@ -175,28 +163,19 @@ func generateRSAKey() (*rsa.PrivateKey, error) {
 	return rsa.GenerateKey(rand.Reader, rsaKeyBytes)
 }
 
-func requestFromKey(name string, role resources.IAMRole, key *rsa.PrivateKey) *resources.ServiceAccountRequest {
+func publicKeyFromKey(key *rsa.PrivateKey) *resources.PublicKey {
 	encoder := base64.RawURLEncoding
 	modulus, exponent := rsaPublicKeyToBytes(&key.PublicKey)
-
-	return &resources.ServiceAccountRequest{
-		Name: name,
-		Role: role,
-		Type: resources.ServiceAccountJWT,
-		PublicKey: &resources.PublicKey{
-			Use:       "sig",
-			Type:      "RSA",
-			Algorithm: "RSA256",
-			KeyID:     defaultKeyID,
-			Modulus:   encoder.EncodeToString(modulus),
-			Exponent:  encoder.EncodeToString(exponent),
-		},
+	return &resources.PublicKey{
+		Use:       "sig",
+		Type:      "RSA",
+		Algorithm: "RS256",
+		KeyID:     defaultKeyID,
+		Modulus:   encoder.EncodeToString(modulus),
+		Exponent:  encoder.EncodeToString(exponent),
 	}
 }
 
-// rsaPublicKeyToBytes take an RSA PublicKey struct as inpunt and return two
-// bytes array, that follows the  https://www.rfc-editor.org/rfc/rfc7518#section-6.3.1
-// specification, needed by a JWK
 func rsaPublicKeyToBytes(key *rsa.PublicKey) ([]byte, []byte) {
 	modulus := key.N.Bytes()
 

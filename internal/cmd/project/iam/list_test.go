@@ -16,56 +16,46 @@
 package iam
 
 import (
-	"net/http"
-	"net/http/httptest"
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 
-	"github.com/mia-platform/miactl/internal/client"
 	"github.com/mia-platform/miactl/internal/iam"
 	"github.com/mia-platform/miactl/internal/printer"
 )
 
-func TestListAllIAMIdentities(t *testing.T) {
-	companyID := "company"
-	projectID := "project"
+func TestListEntities(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	companyID := "company-id"
+	projectID := "project-id"
+	fake := iam.NewFakeRBAC(t, companyID)
+	fake.Principals = []iam.Principal{{ID: "user-1"}, {ID: "principal-1", ClientID: "client-1"}}
+	fake.Groups = []iam.Group{{ID: "group-1", Name: "devs"}}
+
 	testCases := map[string]struct {
-		server       *httptest.Server
-		searchParams map[string]bool
-		err          bool
+		companyID  string
+		projectID  string
+		entityType string
+		err        error
 	}{
-		"valid get response": {
-			server:       iam.TestServerForProjectIAMList(t, companyID, projectID),
-			searchParams: map[string]bool{},
-		},
-		"valid get with search parameters": {
-			server: iam.TestServerForProjectIAMList(t, companyID, projectID),
-			searchParams: map[string]bool{
-				iam.ServiceAccountsEntityName: true,
-				iam.GroupsEntityName:          true,
-			},
-		},
-		"invalid body response": {
-			server: iam.ErrorTestServerForProjectIAMList(t, companyID, projectID),
-			err:    true,
-		},
+		"users":            {companyID: companyID, projectID: projectID, entityType: iam.UsersEntityName},
+		"groups":           {companyID: companyID, projectID: projectID, entityType: iam.GroupsEntityName},
+		"service accounts": {companyID: companyID, projectID: projectID, entityType: iam.ServiceAccountsEntityName},
+		"all the entities": {companyID: companyID, projectID: projectID, err: iam.ErrNotAvailable},
+		"missing company":  {projectID: projectID, entityType: iam.UsersEntityName},
+		"missing project":  {companyID: companyID, entityType: iam.UsersEntityName},
 	}
 
 	for testName, testCase := range testCases {
 		t.Run(testName, func(t *testing.T) {
-			defer testCase.server.Close()
-			clientConfig := &client.Config{
-				Transport: http.DefaultTransport,
-				Host:      testCase.server.URL,
-			}
-			client, err := client.APIClientForConfig(clientConfig)
-			require.NoError(t, err)
-			err = listAllIAMEntities(t.Context(), client, companyID, projectID, testCase.searchParams, &printer.NopPrinter{})
-			if testCase.err {
+			err := listEntities(t.Context(), fake.Client(t), testCase.companyID, testCase.projectID, testCase.entityType, "", false, &printer.NopPrinter{}, &bytes.Buffer{})
+			switch {
+			case testCase.err != nil:
+				assert.ErrorIs(t, err, testCase.err)
+			case len(testCase.companyID) == 0 || len(testCase.projectID) == 0:
 				assert.Error(t, err)
-			} else {
+			default:
 				assert.NoError(t, err)
 			}
 		})

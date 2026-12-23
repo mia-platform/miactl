@@ -19,9 +19,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mia-platform/miactl/internal/clioptions"
-	"github.com/mia-platform/miactl/internal/cmd/company/iam/group"
 	"github.com/mia-platform/miactl/internal/cmd/company/iam/serviceaccount"
-	"github.com/mia-platform/miactl/internal/cmd/company/iam/user"
+	"github.com/mia-platform/miactl/internal/iam"
 )
 
 func AddCmd(options *clioptions.CLIOptions) *cobra.Command {
@@ -34,9 +33,9 @@ add them to the company selected via the flag or context`,
 
 	cmd.AddCommand(
 		serviceaccount.CreateServiceAccountCmd(options),
-		user.AddCmd(options),
-		group.AddCmd(options),
-		group.AddMemberCmd(options),
+		iam.NotAvailableCmd("user", "Add a user to a company"),
+		iam.NotAvailableCmd("group", "Create a new group in a company"),
+		iam.NotAvailableCmd("group-member", "Add one or more users to a group"),
 	)
 
 	return cmd

@@ -16,169 +16,145 @@
 package iam
 
 import (
-	"fmt"
+	"slices"
+	"strconv"
 	"strings"
-	"time"
 
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
-
-	"github.com/mia-platform/miactl/internal/resources"
-	"github.com/mia-platform/miactl/internal/util"
 )
 
-func RowForIAMIdentity(identity resources.IAMIdentity) []string {
-	caser := cases.Title(language.English)
+func RowForUser(user Principal) []string {
+	groupNames := make([]string, 0, len(user.Groups))
+	for _, group := range user.Groups {
+		groupNames = append(groupNames, groupName(group.Name, group.Title))
+	}
 	return []string{
-		identity.ID,
-		caser.String(readableType(identity.Type)),
-		identity.Name,
-		caser.String(strings.Join(readableRoles(identity.Roles), ", ")),
+		user.ID,
+		userName(user),
+		orDash(user.Email),
+		orDash(readableRoles(companyRoles(user.Roles))),
+		orDash(strings.Join(groupNames, ", ")),
 	}
 }
 
-func RowForProjectIAMIdentity(projectID string) func(resources.IAMIdentity) []string {
-	return func(identity resources.IAMIdentity) []string {
-		fmt.Println(identity)
-		var roleStrings []string
-		inherited := ""
-		caser := cases.Title(language.English)
-		var environmentRoles []string
+// RowForServiceAccount shows the client id of the service account, the one its commands take
+func RowForServiceAccount(serviceAccount Principal) []string {
+	return []string{
+		serviceAccountID(serviceAccount),
+		serviceAccountName(serviceAccount),
+		orDash(readableRoles(companyRoles(serviceAccount.Roles))),
+	}
+}
 
-		if len(identity.ProjectsRole) > 0 {
-			for _, role := range identity.ProjectsRole {
-				if role.ID == projectID {
-					roleStrings = readableRoles(role.Roles)
-				}
-				if len(role.Environments) > 0 {
-					for _, environment := range role.Environments {
-						environmentRoles = append(environmentRoles, environment.ID+"="+caser.String(strings.Join(readableRoles(environment.Roles), ", ")))
-					}
-				}
+func RowForGroup(group Group) []string {
+	return []string{
+		group.ID,
+		groupName(group.Name, group.Title),
+		orDash(readableRoles(companyRoles(group.Roles))),
+		strconv.Itoa(group.MembersCount),
+	}
+}
+
+// RowForProjectPrincipal shows the roles of a user or a service account on the project and its environments
+func RowForProjectPrincipal(projectID, entityType string) func(Principal) []string {
+	return func(principal Principal) []string {
+		if entityType == ServiceAccountsEntityName {
+			return projectRow(projectID, serviceAccountID(principal), "service account", serviceAccountName(principal), principal.Roles)
+		}
+		return projectRow(projectID, principal.ID, UsersEntityName, userName(principal), principal.Roles)
+	}
+}
+
+func RowForProjectGroup(projectID string) func(Group) []string {
+	return func(group Group) []string {
+		return projectRow(projectID, group.ID, GroupsEntityName, groupName(group.Name, group.Title), group.Roles)
+	}
+}
+
+// projectRow shows the role of each scope, inherited from the scope above unless its own one is higher
+func projectRow(projectID, id, entityType, name string, assignments []RoleAssignment) []string {
+	caser := cases.Title(language.English)
+	inheritedKey := ""
+	if roles := companyRoles(assignments); len(roles) > 0 {
+		inheritedKey = roles[0]
+	}
+
+	projectKey, inherited := shownRole(inheritedKey, roleKeys(scopeAssignments(assignments, ProjectScope(projectID), isConsoleRole)))
+	projectRole := caser.String(readableRole(projectKey))
+	if inherited && len(projectRole) > 0 {
+		projectRole += " (inherited)"
+	}
+
+	ids := environmentIDs(projectID, assignments)
+	environmentRoles := make([]string, 0, len(ids))
+	for _, environmentID := range ids {
+		ownKeys := roleKeys(scopeAssignments(assignments, EnvironmentScope(projectID, environmentID), isConsoleRole))
+		environmentKey, environmentInherited := shownRole(projectKey, ownKeys)
+		environmentRole := environmentID + "=" + caser.String(readableRole(environmentKey))
+		if environmentInherited {
+			environmentRole += " (inherited)"
+		}
+		environmentRoles = append(environmentRoles, environmentRole)
+	}
+
+	return []string{
+		id,
+		caser.String(entityType),
+		name,
+		projectRole,
+		strings.Join(environmentRoles, " "),
+	}
+}
+
+// environmentIDs returns the environments of the project with roles directly assigned
+func environmentIDs(projectID string, assignments []RoleAssignment) []string {
+	prefix := ProjectScope(projectID) + "/environments/"
+	ids := make([]string, 0)
+	for _, assignment := range assignments {
+		if len(assignment.GroupID) > 0 || !isConsoleRole(assignment.Role) {
+			continue
+		}
+		for _, scope := range assignment.AppliedToScopes {
+			if id, found := strings.CutPrefix(scope, prefix); found && !slices.Contains(ids, id) {
+				ids = append(ids, id)
 			}
 		}
-
-		if len(roleStrings) == 0 {
-			roleStrings = projectReadableRoles(identity.Roles)
-			inherited = " (inherited)"
-		}
-
-		roles := caser.String(strings.Join(roleStrings, ", "))
-		if len(roles) > 0 {
-			roles += inherited
-		}
-		return []string{
-			identity.ID,
-			caser.String(readableType(identity.Type)),
-			identity.Name,
-			roles,
-			strings.Join(environmentRoles, " "),
-		}
 	}
+	slices.Sort(ids)
+	return ids
 }
 
-func RowForUserIdentity(identity resources.UserIdentity) []string {
+func userName(user Principal) string {
+	return firstNonEmpty(user.Name, user.PreferredUsername, user.Email, user.Subject)
+}
+
+func serviceAccountID(serviceAccount Principal) string {
+	return firstNonEmpty(serviceAccount.ClientID, serviceAccount.Subject)
+}
+
+func serviceAccountName(serviceAccount Principal) string {
+	return firstNonEmpty(serviceAccount.ClientName, serviceAccount.ClientID, serviceAccount.Subject)
+}
+
+// groupName names a built-in group without title by the last segment of its urn, as the Console
+func groupName(name, title string) string {
+	if len(title) > 0 {
+		return title
+	}
+	if isBuiltInGroup(name) {
+		return name[strings.LastIndex(name, ":")+1:]
+	}
+	return name
+}
+
+func readableRoles(roleKeys []string) string {
 	caser := cases.Title(language.English)
-	groupNames := make([]string, 0, len(identity.Groups))
-	for _, group := range identity.Groups {
-		groupNames = append(groupNames, group.Name)
+	roles := make([]string, 0, len(roleKeys))
+	for _, key := range roleKeys {
+		roles = append(roles, readableRole(key))
 	}
-
-	groups := "-"
-	if len(groupNames) > 0 {
-		groups = strings.Join(groupNames, ", ")
-	}
-
-	roles := "-"
-	if len(identity.Roles) > 0 {
-		roles = caser.String(strings.Join(readableRoles(identity.Roles), ", "))
-	}
-
-	lastLogin := "-"
-	if !identity.LastLogin.IsZero() {
-		lastLogin = util.HumanDuration(time.Since(identity.LastLogin))
-	}
-
-	return []string{
-		identity.ID,
-		identity.FullName,
-		identity.Email,
-		roles,
-		groups,
-		lastLogin,
-	}
-}
-
-func RowForGroupIdentity(identity resources.GroupIdentity) []string {
-	caser := cases.Title(language.English)
-	memberNames := make([]string, 0, len(identity.Members))
-	for _, member := range identity.Members {
-		memberNames = append(memberNames, member.Name)
-	}
-
-	names := "-"
-	if len(memberNames) > 0 {
-		names = strings.Join(memberNames, ", ")
-	}
-	return []string{
-		identity.ID,
-		readableType(identity.Name),
-		caser.String(readableRole(identity.Role)),
-		names,
-	}
-}
-
-func RowForServiceAccountIdentity(identity resources.ServiceAccountIdentity) []string {
-	caser := cases.Title(language.English)
-	roles := "-"
-	if len(identity.Roles) > 0 {
-		roles = caser.String(strings.Join(readableRoles(identity.Roles), ", "))
-	}
-
-	lastLogin := "-"
-	if !identity.LastLogin.IsZero() {
-		lastLogin = util.HumanDuration(time.Since(identity.LastLogin))
-	}
-
-	return []string{
-		identity.ID,
-		identity.Name,
-		roles,
-		lastLogin,
-	}
-}
-
-func readableType(identityType string) string {
-	switch identityType {
-	case UsersEntityName:
-		return "user"
-	case GroupsEntityName:
-		return "group"
-	case ServiceAccountsEntityName:
-		return "service account"
-	default:
-		return identityType
-	}
-}
-
-func readableRoles(roles []string) []string {
-	transformedRoles := make([]string, 0, len(roles))
-	for _, role := range roles {
-		transformedRoles = append(transformedRoles, readableRole(role))
-	}
-
-	return transformedRoles
-}
-
-func projectReadableRoles(roles []string) []string {
-	transformedRoles := make([]string, 0)
-	for _, role := range roles {
-		if role != "guest" {
-			transformedRoles = append(transformedRoles, readableRole(role))
-		}
-	}
-
-	return transformedRoles
+	return caser.String(strings.Join(roles, ", "))
 }
 
 func readableRole(role string) string {
@@ -190,4 +166,11 @@ func readableRole(role string) string {
 	default:
 		return role
 	}
+}
+
+func orDash(value string) string {
+	if len(value) == 0 {
+		return "-"
+	}
+	return value
 }

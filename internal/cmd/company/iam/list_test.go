@@ -16,185 +16,129 @@
 package iam
 
 import (
-	"net/http"
-	"net/http/httptest"
+	"bytes"
+	"fmt"
+	"strconv"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/mia-platform/miactl/internal/client"
+	"github.com/mia-platform/miactl/internal/clioptions"
 	"github.com/mia-platform/miactl/internal/iam"
 	"github.com/mia-platform/miactl/internal/printer"
 )
 
-func TestListAllIAMIdentities(t *testing.T) {
+func TestListAllIAMIdentitiesNotAvailable(t *testing.T) {
+	cmd := ListCmd(clioptions.NewCLIOptions())
+	cmd.SetArgs([]string{"--users"})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	assert.ErrorIs(t, cmd.Execute(), iam.ErrNotAvailable)
+}
+
+func TestListEntities(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	companyID := "company-id"
+	fake := iam.NewFakeRBAC(t, companyID)
+	for i := range iam.PageSize + 1 {
+		fake.Principals = append(fake.Principals, iam.Principal{ID: fmt.Sprintf("user-%d", i), Email: "user@example.com"})
+	}
+	fake.Principals = append(fake.Principals, iam.Principal{ID: "principal-sa", ClientID: "client-1"})
+	fake.Groups = []iam.Group{{ID: "group-1", Name: "devs"}}
+
 	testCases := map[string]struct {
-		server       *httptest.Server
-		companyID    string
-		searchParams map[string]bool
-		err          bool
+		companyID     string
+		entityType    string
+		continueToken string
+		expectedRows  int
+		expectedNext  string
+		expectErr     bool
 	}{
-		"valid get response": {
-			server:       iam.TestServerForCompanyIAMList(t, companyID),
+		"first page of users": {
 			companyID:    companyID,
-			searchParams: map[string]bool{},
+			entityType:   iam.UsersEntityName,
+			expectedRows: iam.PageSize,
+			expectedNext: fmt.Sprintf("--continue %d", iam.PageSize),
 		},
-		"valid get with search parameters": {
-			server:    iam.TestServerForCompanyIAMList(t, companyID),
-			companyID: companyID,
-			searchParams: map[string]bool{
-				iam.ServiceAccountsEntityName: true,
-				iam.GroupsEntityName:          true,
-			},
+		"next page of users": {
+			companyID:     companyID,
+			entityType:    iam.UsersEntityName,
+			continueToken: strconv.Itoa(iam.PageSize),
+			expectedRows:  1,
 		},
-		"invalid body response": {
-			server:    iam.ErrorTestServerForCompanyIAMList(t, companyID),
-			companyID: companyID,
-			err:       true,
+		"service accounts": {
+			companyID:    companyID,
+			entityType:   iam.ServiceAccountsEntityName,
+			expectedRows: 1,
+		},
+		"groups": {
+			companyID:    companyID,
+			entityType:   iam.GroupsEntityName,
+			expectedRows: 1,
+		},
+		"missing company": {
+			entityType: iam.UsersEntityName,
+			expectErr:  true,
 		},
 	}
 
 	for testName, testCase := range testCases {
 		t.Run(testName, func(t *testing.T) {
-			defer testCase.server.Close()
-			clientConfig := &client.Config{
-				Transport: http.DefaultTransport,
-				Host:      testCase.server.URL,
-			}
-
-			client, err := client.APIClientForConfig(clientConfig)
-			require.NoError(t, err)
-			err = listAllIAMEntities(t.Context(), client, testCase.companyID, testCase.searchParams, &printer.NopPrinter{})
-			if testCase.err {
+			p := &recordingPrinter{}
+			out := &bytes.Buffer{}
+			err := listEntities(t.Context(), fake.Client(t), testCase.companyID, testCase.entityType, testCase.continueToken, false, p, out)
+			if testCase.expectErr {
 				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Len(t, p.rows, testCase.expectedRows)
+			if len(testCase.expectedNext) > 0 {
+				assert.Contains(t, out.String(), testCase.expectedNext)
 			} else {
-				assert.NoError(t, err)
+				assert.Empty(t, out.String())
 			}
 		})
 	}
 }
 
-func TestListUsersIdentities(t *testing.T) {
-	companyID := "user"
-	testCases := map[string]struct {
-		server    *httptest.Server
-		companyID string
-		err       bool
-	}{
-		"valid get response": {
-			server:    iam.TestServerForCompanySpecificList(t, companyID, iam.UsersEntityName),
-			companyID: companyID,
-		},
-		"invalid body response": {
-			server:    iam.ErrorTestServerForCompanyIAMList(t, companyID),
-			companyID: companyID,
-			err:       true,
-		},
-	}
+type recordingPrinter struct {
+	printer.NopPrinter
 
-	for testName, testCase := range testCases {
-		t.Run(testName, func(t *testing.T) {
-			defer testCase.server.Close()
-			clientConfig := &client.Config{
-				Transport: http.DefaultTransport,
-				Host:      testCase.server.URL,
-			}
-
-			client, err := client.APIClientForConfig(clientConfig)
-			require.NoError(t, err)
-
-			err = listSpecificEntities(t.Context(), client, testCase.companyID, iam.UsersEntityName, &printer.NopPrinter{})
-			if testCase.err {
-				assert.Error(t, err)
-			} else {
-				assert.NoError(t, err)
-			}
-		})
-	}
+	rows [][]string
 }
 
-func TestListGroupsIdentities(t *testing.T) {
-	companyID := "group-list"
-	testCases := map[string]struct {
-		server       *httptest.Server
-		clientConfig *client.Config
-		companyID    string
-		err          bool
-	}{
-		"valid get response": {
-			server:    iam.TestServerForCompanySpecificList(t, companyID, iam.GroupsEntityName),
-			companyID: companyID,
-			clientConfig: &client.Config{
-				Transport: http.DefaultTransport,
-			},
-		},
-		"invalid body response": {
-			server:    iam.ErrorTestServerForCompanyIAMList(t, companyID),
-			companyID: companyID,
-			clientConfig: &client.Config{
-				Transport: http.DefaultTransport,
-			},
-			err: true,
-		},
-	}
+func (p *recordingPrinter) Keys(...string) printer.IPrinter { return p }
 
-	for testName, testCase := range testCases {
-		t.Run(testName, func(t *testing.T) {
-			defer testCase.server.Close()
-			testCase.clientConfig.Host = testCase.server.URL
-			client, err := client.APIClientForConfig(testCase.clientConfig)
-			require.NoError(t, err)
-
-			err = listSpecificEntities(t.Context(), client, testCase.companyID, iam.GroupsEntityName, &printer.NopPrinter{})
-			if testCase.err {
-				assert.Error(t, err)
-			} else {
-				assert.NoError(t, err)
-			}
-		})
-	}
+func (p *recordingPrinter) BulkRecords(rows ...[]string) printer.IPrinter {
+	p.rows = append(p.rows, rows...)
+	return p
 }
 
-func TestServiceAccountGroupsIdentities(t *testing.T) {
-	companyID := "service-account"
-	testCases := map[string]struct {
-		server       *httptest.Server
-		clientConfig *client.Config
-		companyID    string
-		err          bool
-	}{
-		"valid get response": {
-			server:    iam.TestServerForCompanySpecificList(t, companyID, iam.ServiceAccountsEntityName),
-			companyID: companyID,
-			clientConfig: &client.Config{
-				Transport: http.DefaultTransport,
-			},
-		},
-		"invalid body response": {
-			server:    iam.ErrorTestServerForCompanyIAMList(t, companyID),
-			companyID: companyID,
-			clientConfig: &client.Config{
-				Transport: http.DefaultTransport,
-			},
-			err: true,
-		},
+func TestNotAvailableCommands(t *testing.T) {
+	options := clioptions.NewCLIOptions()
+	testCases := map[string][]string{
+		"add user":                  {"add", "user", "--email", "user@example.com", "--role", "guest"},
+		"add group":                 {"add", "group", "devs"},
+		"add group member":          {"add", "group-member", "--group-id", "group-1"},
+		"remove user":               {"remove", "user", "--user-id", "user-1"},
+		"remove group":              {"remove", "group"},
+		"remove group member":       {"remove", "group-member", "--group-id", "group-1"},
+		"create basic sa":           {"add", "serviceaccount", "basic", "foo", "--role", "guest"},
+		"list all":                  {"list", "--users"},
+		"list all without any flag": {"list"},
 	}
 
-	for testName, testCase := range testCases {
+	for testName, args := range testCases {
 		t.Run(testName, func(t *testing.T) {
-			defer testCase.server.Close()
-			testCase.clientConfig.Host = testCase.server.URL
-			client, err := client.APIClientForConfig(testCase.clientConfig)
-			require.NoError(t, err)
-
-			err = listSpecificEntities(t.Context(), client, testCase.companyID, iam.ServiceAccountsEntityName, &printer.NopPrinter{})
-			if testCase.err {
-				assert.Error(t, err)
-			} else {
-				assert.NoError(t, err)
-			}
+			cmd := &cobra.Command{Use: "iam"}
+			cmd.AddCommand(AddCmd(options), RemoveCmd(options), ListCmd(options))
+			cmd.SetArgs(args)
+			cmd.SetOut(&bytes.Buffer{})
+			cmd.SetErr(&bytes.Buffer{})
+			assert.ErrorIs(t, cmd.Execute(), iam.ErrNotAvailable)
 		})
 	}
 }

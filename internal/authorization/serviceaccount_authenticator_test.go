@@ -21,16 +21,19 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/mia-platform/miactl/internal/client"
+	"github.com/mia-platform/miactl/internal/jws"
 )
 
 func TestBasicAuthenticator(t *testing.T) {
@@ -117,6 +120,103 @@ func TestJWTAuthenticator(t *testing.T) {
 			}
 
 			token, err := ua.AccessToken()
+			require.NoError(t, err)
+			assert.Equal(t, testCase.expectedToken, token.AccessToken)
+		})
+	}
+}
+
+func TestJWTAuthenticatorWithAuthorizationServer(t *testing.T) {
+	const rejected = "{\"error\":\"invalid_client\",\"message\":\"invalid client\"}"
+	keyData := testKeyData(t)
+	key, err := rsaKeyFromBase64(keyData)
+	require.NoError(t, err)
+
+	testCases := map[string]struct {
+		withMetadata  bool
+		tokenStatus   int
+		tokenResponse string
+		expectedToken string
+		expectedError string
+	}{
+		"token from the authorization server": {
+			withMetadata:  true,
+			tokenStatus:   http.StatusOK,
+			tokenResponse: "{\"access_token\":\"oidc\",\"token_type\":\"Bearer\",\"expires_in\":300}",
+			expectedToken: "oidc",
+		},
+		"rejected by the authorization server too": {
+			withMetadata:  true,
+			tokenStatus:   http.StatusUnauthorized,
+			tokenResponse: "{\"error\":\"unauthorized_client\"}",
+			expectedError: "unauthorized_client",
+		},
+		"no authorization server returns the Console error": {
+			expectedError: "invalid client",
+		},
+	}
+
+	for testName, testCase := range testCases {
+		t.Run(testName, func(t *testing.T) {
+			var serverURL string
+			server := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case serviceAccountAuthEndpoint:
+					w.WriteHeader(http.StatusUnauthorized)
+					w.Write([]byte(rejected))
+				case protectedResourceMetadataPath:
+					if !testCase.withMetadata {
+						http.NotFound(w, r)
+						return
+					}
+					json.NewEncoder(w).Encode(protectedResourceMetadata{AuthorizationServers: []string{serverURL}})
+				case "/.well-known/openid-configuration":
+					json.NewEncoder(w).Encode(map[string]any{
+						"issuer":                 serverURL,
+						"authorization_endpoint": serverURL + "/authorize",
+						"token_endpoint":         serverURL + "/token",
+					})
+				case "/token":
+					assert.Equal(t, http.MethodPost, r.Method)
+					assert.Empty(t, r.Header.Get("Authorization"))
+					assert.Equal(t, "client_credentials", r.PostFormValue("grant_type"))
+					assert.Equal(t, "id", r.PostFormValue("client_id"))
+					assert.Equal(t, "urn:ietf:params:oauth:client-assertion-type:jwt-bearer", r.PostFormValue("client_assertion_type"))
+
+					assertion := r.PostFormValue("client_assertion")
+					assert.NoError(t, jws.Verify(assertion, &key.PublicKey))
+					claims, err := jws.Decode(assertion)
+					if assert.NoError(t, err) {
+						assert.Equal(t, "id", claims.Iss)
+						assert.Equal(t, "id", claims.Sub)
+						assert.Equal(t, serverURL, claims.Aud)
+						// Keycloak refuses assertions that expire in more than 60 seconds
+						assert.LessOrEqual(t, claims.Exp, time.Now().Add(time.Minute).Unix())
+					}
+					w.WriteHeader(testCase.tokenStatus)
+					w.Write([]byte(testCase.tokenResponse))
+				default:
+					assert.Failf(t, "unexpected request", "%s request %s", r.Method, r.RequestURI)
+				}
+			})
+			serverURL = server.URL
+			defer server.Close()
+
+			auth := &serviceAccountAuthenticator{
+				userAuth:       &testAuthCacheProvider{expired: true},
+				client:         apiClientForServer(t, server),
+				clientID:       "id",
+				keyID:          "miactl",
+				privateKeyData: keyData,
+			}
+
+			token, err := auth.AccessToken()
+			if len(testCase.expectedError) > 0 {
+				require.ErrorContains(t, err, testCase.expectedError)
+				assert.Nil(t, token)
+				return
+			}
 			require.NoError(t, err)
 			assert.Equal(t, testCase.expectedToken, token.AccessToken)
 		})

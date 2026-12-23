@@ -16,86 +16,53 @@
 package serviceaccount
 
 import (
-	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/mia-platform/miactl/internal/client"
+	"github.com/mia-platform/miactl/internal/iam"
 )
 
 func TestRemoveServiceAccount(t *testing.T) {
+	companyID := "company-id"
 	testCases := map[string]struct {
-		server           *httptest.Server
 		companyID        string
 		serviceAccountID string
+		fail             bool
 		expectErr        bool
 	}{
 		"remove service account": {
-			server:           removeServiceAccountTestServer(t),
-			companyID:        "success",
-			serviceAccountID: "000000000000000000000001",
+			companyID:        companyID,
+			serviceAccountID: "client-1",
 		},
 		"missing company": {
-			server:           removeServiceAccountTestServer(t),
-			companyID:        "",
-			serviceAccountID: "000000000000000000000001",
+			serviceAccountID: "client-1",
 			expectErr:        true,
 		},
 		"missing service account id": {
-			server:           removeServiceAccountTestServer(t),
-			companyID:        "success",
-			serviceAccountID: "",
-			expectErr:        true,
+			companyID: companyID,
+			expectErr: true,
 		},
 		"error from backend": {
-			server:           removeServiceAccountTestServer(t),
-			companyID:        "fail",
-			serviceAccountID: "000000000000000000000001",
+			companyID:        companyID,
+			serviceAccountID: "client-1",
+			fail:             true,
 			expectErr:        true,
 		},
 	}
 
 	for testName, testCase := range testCases {
 		t.Run(testName, func(t *testing.T) {
-			server := testCase.server
-			defer server.Close()
-			client, err := client.APIClientForConfig(&client.Config{
-				Host: server.URL,
-			})
-			require.NoError(t, err)
-			err = removeCompanyServiceAccount(
-				t.Context(),
-				client,
-				testCase.companyID,
-				testCase.serviceAccountID,
-			)
-
-			switch testCase.expectErr {
-			case true:
+			fake := iam.NewFakeRBAC(t, companyID)
+			fake.Fail = testCase.fail
+			err := removeCompanyServiceAccount(t.Context(), fake.Client(t), testCase.companyID, testCase.serviceAccountID)
+			if testCase.expectErr {
 				assert.Error(t, err)
-			default:
-				assert.NoError(t, err)
+				return
 			}
+			require.NoError(t, err)
+			assert.Equal(t, []string{"DELETE /api/rbac/service-accounts/client-1"}, fake.Calls)
 		})
 	}
-}
-
-func removeServiceAccountTestServer(t *testing.T) *httptest.Server {
-	t.Helper()
-
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodDelete && r.URL.Path == fmt.Sprintf(removeServiceAccountTemplate, "success", "000000000000000000000001"):
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodDelete && r.URL.Path == fmt.Sprintf(removeServiceAccountTemplate, "fail", "000000000000000000000001"):
-			w.WriteHeader(http.StatusBadRequest)
-		default:
-			assert.Fail(t, "request not implemented", "request received for %s with %s method", r.URL, r.Method)
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
 }

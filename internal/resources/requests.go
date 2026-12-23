@@ -24,48 +24,6 @@ type RefreshTokenRequest struct {
 	RefreshToken string `json:"refreshToken"`
 }
 
-type ServiceAccountRequest struct {
-	Name      string     `json:"name"`
-	Type      string     `json:"tokenEndpointAuthMethod"` //nolint: tagliatelle
-	Role      IAMRole    `json:"role"`
-	PublicKey *PublicKey `json:"publicKey,omitempty"`
-}
-
-type AddUserRequest struct {
-	Email string  `json:"email"`
-	Role  IAMRole `json:"role"`
-}
-
-type CreateGroupRequest struct {
-	Name    string   `json:"name"`
-	Role    IAMRole  `json:"role"`
-	Members []string `json:"members"`
-}
-
-type AddMembersToGroup struct {
-	Members []string `json:"emails"` //nolint: tagliatelle
-}
-
-type RemoveMembersToGroup struct {
-	Members []string `json:"memberIds"` //nolint: tagliatelle
-}
-
-type EditIAMRole struct {
-	Role         IAMRole           `json:"role,omitempty"`
-	ProjectsRole []EditProjectRole `json:"projectsRole,omitempty"`
-}
-
-type EditProjectRole struct {
-	ProjectID        string                `json:"projectId"`
-	Role             *IAMRole              `json:"role,omitempty"`
-	EnvironmentsRole []EditEnvironmentRole `json:"environmentsRole,omitempty"`
-}
-
-type EditEnvironmentRole struct {
-	EnvironmentID string  `json:"envId"` //nolint: tagliatelle
-	Role          IAMRole `json:"role"`
-}
-
 type PublicKey struct {
 	Type      string `json:"kty"` //nolint: tagliatelle
 	Use       string `json:"use"` //nolint: tagliatelle
@@ -78,9 +36,6 @@ type PublicKey struct {
 type IAMRole string
 
 const (
-	ServiceAccountBasic = "client_secret_basic"
-	ServiceAccountJWT   = "private_key_jwt"
-
 	IAMRoleGuest        = IAMRole("guest")
 	IAMRoleReporter     = IAMRole("reporter")
 	IAMRoleDeveloper    = IAMRole("developer")

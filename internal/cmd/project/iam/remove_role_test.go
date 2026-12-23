@@ -16,105 +16,65 @@
 package iam
 
 import (
-	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/mia-platform/miactl/internal/client"
 	"github.com/mia-platform/miactl/internal/iam"
 )
 
 func TestRemoveRoleForEntity(t *testing.T) {
 	companyID := "company"
 	projectID := "project"
-	entityID := "entity-id"
 	testCases := map[string]struct {
-		server     *httptest.Server
-		roleChange roleChanges
-		err        bool
+		changes       roleChanges
+		fail          bool
+		expectedCalls []string
+		expectErr     bool
 	}{
-		"remove role to user": {
-			server: iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.UsersEntityName),
-			roleChange: roleChanges{
-				companyID:  companyID,
-				projectID:  projectID,
-				entityID:   entityID,
-				entityType: iam.UsersEntityName,
-			},
+		"project role": {
+			changes:       roleChanges{companyID: companyID, projectID: projectID, entityID: "client-1", entityType: iam.ServiceAccountsEntityName},
+			expectedCalls: []string{`POST /api/rbac/authz/principals/principal-1/unassign {"id":"a1"}`},
 		},
-		"remove role to group": {
-			server: iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.GroupsEntityName),
-			roleChange: roleChanges{
-				companyID:  companyID,
-				projectID:  projectID,
-				entityID:   entityID,
-				entityType: iam.GroupsEntityName,
-			},
+		"environment role": {
+			changes:       roleChanges{companyID: companyID, projectID: projectID, entityID: "client-1", entityType: iam.ServiceAccountsEntityName, environmentName: "dev"},
+			expectedCalls: []string{`POST /api/rbac/authz/principals/principal-1/unassign {"id":"a2"}`},
 		},
-		"remove role to service account": {
-			server: iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.ServiceAccountsEntityName),
-			roleChange: roleChanges{
-				companyID:  companyID,
-				projectID:  projectID,
-				entityID:   entityID,
-				entityType: iam.ServiceAccountsEntityName,
-			},
+		"no role to remove": {
+			changes: roleChanges{companyID: companyID, projectID: projectID, entityID: "user-1", entityType: iam.UsersEntityName},
 		},
-		"missing company ID": {
-			server: iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.ServiceAccountsEntityName),
-			roleChange: roleChanges{
-				companyID:  "",
-				projectID:  projectID,
-				entityID:   entityID,
-				entityType: iam.ServiceAccountsEntityName,
-			},
-
-			err: true,
+		"missing entity": {
+			changes:   roleChanges{companyID: companyID, projectID: projectID, entityType: iam.UsersEntityName},
+			expectErr: true,
 		},
-		"missing project ID": {
-			server: iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.ServiceAccountsEntityName),
-			roleChange: roleChanges{
-				companyID:  companyID,
-				projectID:  "",
-				entityID:   entityID,
-				entityType: iam.ServiceAccountsEntityName,
-			},
-			err: true,
-		},
-		"missing entity ID": {
-			server: iam.TestServerForCompanyIAMEditRole(t, companyID, entityID, iam.ServiceAccountsEntityName),
-			roleChange: roleChanges{
-				companyID:  companyID,
-				projectID:  projectID,
-				entityID:   "",
-				entityType: iam.ServiceAccountsEntityName,
-			},
-			err: true,
-		},
-		"invalid body response": {
-			server: iam.ErrorTestServerForEditIAMRole(t, companyID, entityID),
-			err:    true,
+		"error from backend": {
+			changes:   roleChanges{companyID: companyID, projectID: projectID, entityID: "user-1", entityType: iam.UsersEntityName},
+			fail:      true,
+			expectErr: true,
 		},
 	}
 
 	for testName, testCase := range testCases {
 		t.Run(testName, func(t *testing.T) {
-			defer testCase.server.Close()
-			clientConfig := &client.Config{
-				Transport: http.DefaultTransport,
-				Host:      testCase.server.URL,
+			fake := iam.NewFakeRBAC(t, companyID)
+			fake.Principals = []iam.Principal{
+				{ID: "user-1"},
+				{ID: "principal-1", ClientID: "client-1", Roles: []iam.RoleAssignment{
+					{ID: "a1", Role: iam.BuiltInRole("developer"), AppliedToScopes: []string{iam.ProjectScope(projectID)}},
+					{ID: "a2", Role: iam.BuiltInRole("guest"), AppliedToScopes: []string{iam.EnvironmentScope(projectID, "dev")}},
+				}},
 			}
-			client, err := client.APIClientForConfig(clientConfig)
-			require.NoError(t, err)
-			err = removeRoleForEntity(t.Context(), client, testCase.roleChange)
-			if testCase.err {
+			fake.Groups = []iam.Group{{ID: "group-1", Name: "devs"}}
+			fake.Fail = testCase.fail
+
+			err := removeRoleForEntity(t.Context(), fake.Client(t), testCase.changes)
+			if testCase.expectErr {
 				assert.Error(t, err)
-			} else {
-				assert.NoError(t, err)
+				return
 			}
+			require.NoError(t, err)
+			assert.Equal(t, testCase.expectedCalls, fake.Calls)
 		})
 	}
 }

@@ -16,246 +16,153 @@
 package iam
 
 import (
-	"fmt"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
-	"time"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-
-	"github.com/mia-platform/miactl/internal/resources"
+	"github.com/mia-platform/miactl/internal/client"
 )
 
-func ErrorTestServerForCompanyIAMList(t *testing.T, companyID string) *httptest.Server {
-	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		params := r.URL.Query()
-		require.False(t, params.Has(projectIDsKey), "for company calls no project ids are allowed")
-		internalErrorServerHandler(t, w, r, companyID)
-	}))
+// FakeRBAC is an in-memory rbac-management of a company, recording the role changes and the service account calls
+type FakeRBAC struct {
+	Principals []Principal
+	Groups     []Group
+	Roles      []Role
+	// the calls changing something, as "METHOD path body"
+	Calls []string
+	// when set, every call fails
+	Fail bool
+
+	server *httptest.Server
 }
 
-func ErrorTestServerForProjectIAMList(t *testing.T, companyID, projectID string) *httptest.Server {
-	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		params := r.URL.Query()
-		require.True(t, params.Has(projectIDsKey), "for project calls project ids are required")
-		projectIDs := params[projectIDsKey]
-		require.Len(t, projectIDs, 1, "only one project id is required")
-		assert.Equal(t, projectID, projectIDs[0])
-		internalErrorServerHandler(t, w, r, companyID)
-	}))
+// BuiltInRole returns the built-in console role with key, as listed by the FakeRBAC
+func BuiltInRole(key string) Role {
+	return Role{ID: "role-" + key, Name: builtInRolePrefix + key}
 }
 
-func internalErrorServerHandler(t *testing.T, w http.ResponseWriter, r *http.Request, companyID string) {
+func NewFakeRBAC(t *testing.T, companyID string) *FakeRBAC {
 	t.Helper()
+	fake := &FakeRBAC{}
+	for _, key := range roleHierarchy {
+		fake.Roles = append(fake.Roles, BuiltInRole(key))
+	}
+	fake.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fake.Fail || r.URL.Query().Get(tenantIDKey) != companyID {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"error"}`))
+			return
+		}
+		fake.handle(t, w, r)
+	}))
+	t.Cleanup(fake.server.Close)
+	return fake
+}
+
+func (f *FakeRBAC) Client(t *testing.T) *client.APIClient {
+	t.Helper()
+	c, err := client.APIClientForConfig(&client.Config{Host: f.server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func (f *FakeRBAC) handle(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	t.Helper()
+	query := r.URL.Query()
+	path := r.URL.Path
+	body, _ := io.ReadAll(r.Body)
+
+	if r.Method == http.MethodGet {
+		f.handleGet(t, w, path, query)
+		return
+	}
+
 	switch {
-	case r.Method == http.MethodGet && (r.URL.Path == fmt.Sprintf(entititesPathTemplate, companyID) || r.URL.Path == fmt.Sprintf(usersPathTemplate, companyID) || r.URL.Path == fmt.Sprintf(groupsPathTemplate, companyID) || r.URL.Path == fmt.Sprintf(serviceAccountsPathTemplate, companyID)):
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"statusCode": 401, "message": "unathorized"}`))
+	case r.Method == http.MethodPost && path == serviceAccountsPath+"/register":
+		f.Calls = append(f.Calls, r.Method+" "+path+" "+string(body))
+		f.Principals = append(f.Principals, Principal{ID: "principal-new", ClientID: "new-client-id"})
+		writeJSON(t, w, http.StatusCreated, map[string]string{"client_id": "new-client-id", "client_secret": "secret"})
+	case r.Method == http.MethodPost || r.Method == http.MethodDelete:
+		f.Calls = append(f.Calls, strings.TrimSpace(r.Method+" "+path+" "+string(body)))
+		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.WriteHeader(http.StatusNotFound)
-		require.Fail(t, "unsupported call", "%q, %q", r.Method, r.URL.String())
 	}
 }
 
-func ErrorTestServerForEditIAMRole(t *testing.T, companyID, entityID string) *httptest.Server {
+func (f *FakeRBAC) handleGet(t *testing.T, w http.ResponseWriter, path string, query url.Values) {
 	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPatch && (r.URL.Path == fmt.Sprintf(groupsPathTemplate, companyID)+"/"+entityID || r.URL.Path == fmt.Sprintf(usersPathTemplate, companyID)+"/"+entityID || r.URL.Path == fmt.Sprintf(serviceAccountsPathTemplate, companyID)+"/"+entityID):
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"statusCode": 401, "message": "unathorized"}`))
-		default:
-			w.WriteHeader(http.StatusNotFound)
-			require.Fail(t, "unsupported call", "%q, %q", r.Method, r.URL.String())
-		}
-	}))
-}
-
-func TestServerForCompanyIAMList(t *testing.T, companyID string) *httptest.Server {
-	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		params := r.URL.Query()
-		require.False(t, params.Has(projectIDsKey), "for company calls no project ids are allowed")
-		searchTerms := params["identityType"]
-		if len(searchTerms) == 0 {
-			searchTerms = append(searchTerms, UsersEntityName, GroupsEntityName, ServiceAccountsEntityName)
-		}
-
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == fmt.Sprintf(entititesPathTemplate, companyID):
-			w.WriteHeader(http.StatusOK)
-
-			var identities []interface{}
-			if slices.Contains(searchTerms, UsersEntityName) {
-				identities = append(identities, userExample)
-			}
-			if slices.Contains(searchTerms, GroupsEntityName) {
-				identities = append(identities, groupExample)
-			}
-			if slices.Contains(searchTerms, ServiceAccountsEntityName) {
-				identities = append(identities, serviceAccountExample)
-			}
-
-			payload, err := resources.EncodeResourceToJSON(identities)
-			require.NoError(t, err)
-			_, _ = w.Write(payload)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-			require.Fail(t, "unsupported call", "%q, %q", r.Method, r.URL.String())
-		}
-	}))
-}
-
-func TestServerForProjectIAMList(t *testing.T, companyID, projectID string) *httptest.Server {
-	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		params := r.URL.Query()
-		require.True(t, params.Has(projectIDsKey), "for project calls project ids are required")
-		projectIDs := params[projectIDsKey]
-		require.Len(t, projectIDs, 1, "only one project id is required")
-		assert.Equal(t, projectID, projectIDs[0])
-
-		searchTerms := params["identityType"]
-		if len(searchTerms) == 0 {
-			searchTerms = append(searchTerms, UsersEntityName, GroupsEntityName, ServiceAccountsEntityName)
-		}
-
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == fmt.Sprintf(entititesPathTemplate, companyID):
-			w.WriteHeader(http.StatusOK)
-
-			var identities []interface{}
-			if slices.Contains(searchTerms, UsersEntityName) {
-				identities = append(identities, userExample)
-			}
-			if slices.Contains(searchTerms, GroupsEntityName) {
-				identities = append(identities, groupExample)
-			}
-			if slices.Contains(searchTerms, ServiceAccountsEntityName) {
-				identities = append(identities, serviceAccountExample)
-			}
-
-			payload, err := resources.EncodeResourceToJSON(identities)
-			require.NoError(t, err)
-			_, _ = w.Write(payload)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-			require.Fail(t, "unsupported call", "%q, %q", r.Method, r.URL.String())
-		}
-	}))
-}
-
-func TestServerForCompanySpecificList(t *testing.T, companyID, entityType string) *httptest.Server {
-	t.Helper()
-	var pathTemplate string
-	var responseResources []interface{}
-	switch entityType {
-	case UsersEntityName:
-		pathTemplate = usersPathTemplate
-		responseResources = []interface{}{userExample}
-	case GroupsEntityName:
-		pathTemplate = groupsPathTemplate
-		responseResources = []interface{}{groupExample}
-	case ServiceAccountsEntityName:
-		pathTemplate = serviceAccountsPathTemplate
-		responseResources = []interface{}{serviceAccountExample}
+	switch {
+	case path == principalsPath:
+		items := slices.DeleteFunc(slices.Clone(f.Principals), func(p Principal) bool {
+			isServiceAccount := len(p.ClientID) > 0
+			return isServiceAccount != (query.Get("type") == principalTypeServiceAccount) ||
+				(query.Has("clientId") && p.ClientID != query.Get("clientId"))
+		})
+		writePage(t, w, items, query)
+	case strings.HasPrefix(path, principalsPath+"/"):
+		id := strings.TrimPrefix(path, principalsPath+"/")
+		index := slices.IndexFunc(f.Principals, func(p Principal) bool { return p.ID == id })
+		writeItem(t, w, f.Principals, index)
+	case path == groupsPath:
+		writePage(t, w, f.Groups, query)
+	case strings.HasPrefix(path, groupsPath+"/"):
+		id := strings.TrimPrefix(path, groupsPath+"/")
+		index := slices.IndexFunc(f.Groups, func(g Group) bool { return g.ID == id })
+		writeItem(t, w, f.Groups, index)
+	case path == rolesPath:
+		writePage(t, w, f.Roles, query)
 	default:
-		require.FailNow(t, "unrecognized entity type", "%q", entityType)
+		w.WriteHeader(http.StatusNotFound)
 	}
-
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		params := r.URL.Query()
-		require.Empty(t, params, "no query param supported")
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == fmt.Sprintf(pathTemplate, companyID):
-			w.WriteHeader(http.StatusOK)
-			payload, err := resources.EncodeResourceToJSON(responseResources)
-			require.NoError(t, err)
-			_, _ = w.Write(payload)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-			require.Fail(t, "unsupported call", "%q, %q", r.Method, r.URL.String())
-		}
-	}))
 }
 
-func TestServerForCompanyIAMEditRole(t *testing.T, companyID, entityID, entityType string) *httptest.Server {
+// writePage pages the items by limit, the continue token being the offset of the next page
+func writePage[T any](t *testing.T, w http.ResponseWriter, items []T, query url.Values) {
 	t.Helper()
-	var pathTemplate string
-	switch entityType {
-	case UsersEntityName:
-		pathTemplate = usersPathTemplate
-	case GroupsEntityName:
-		pathTemplate = groupsPathTemplate
-	case ServiceAccountsEntityName:
-		pathTemplate = serviceAccountsPathTemplate
-	default:
-		require.FailNow(t, "unrecognized entity type", "%q", entityType)
+	offset, _ := strconv.Atoi(firstOf(query["continue"]))
+	limit, err := strconv.Atoi(firstOf(query["limit"]))
+	if err != nil || limit <= 0 {
+		limit = len(items)
 	}
-
-	pathTemplate += "/%s"
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPatch && r.URL.Path == fmt.Sprintf(pathTemplate, companyID, entityID):
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"statusCode": 200,"message": "identity roles successfully updated"}`))
-		default:
-			w.WriteHeader(http.StatusNotFound)
-			require.Fail(t, "unsupported call", "%q, %q", r.Method, r.URL.String())
-		}
-	}))
+	offset = min(offset, len(items))
+	end := min(offset+limit, len(items))
+	page := Page[T]{Items: items[offset:end]}
+	if end < len(items) {
+		page.Continue = strconv.Itoa(end)
+	}
+	writeJSON(t, w, http.StatusOK, page)
 }
 
-func testTime() time.Time {
-	result, _ := time.Parse(time.RFC3339, "2000-01-01T00:00:00.000Z")
-	return result
+func writeItem[T any](t *testing.T, w http.ResponseWriter, items []T, index int) {
+	t.Helper()
+	if index < 0 {
+		writeJSON(t, w, http.StatusNotFound, map[string]string{"message": "not found"})
+		return
+	}
+	writeJSON(t, w, http.StatusOK, items[index])
 }
 
-var (
-	userExample = &resources.UserIdentity{
-		ID:    "000000000000000000000000",
-		Email: "user@example.com",
-		Name:  "User Fulle Name",
-		Roles: []string{
-			string(resources.IAMRoleCompanyOwner),
-		},
-		LastLogin: testTime(),
-		Groups: []resources.GroupIdentity{
-			{
-				Name:   "Group Name",
-				RoleID: string(resources.IAMRoleProjectAdmin),
-			},
-			{
-				Name:   "Second Group Name",
-				RoleID: string(resources.IAMRoleGuest),
-			},
-		},
+func writeJSON(t *testing.T, w http.ResponseWriter, status int, data any) {
+	t.Helper()
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(data); err != nil {
+		t.Fatal(err)
 	}
-	groupExample = &resources.GroupIdentity{
-		ID:   "000000000000000000000001",
-		Name: "",
-		Role: string(resources.IAMRoleCompanyOwner),
-		Members: []resources.UserIdentity{
-			{
-				Name: "User Full Name",
-			},
-			{
-				Name: "Other User Full Name",
-			},
-		},
+}
+
+func firstOf(values []string) string {
+	if len(values) == 0 {
+		return ""
 	}
-	serviceAccountExample = &resources.ServiceAccountIdentity{
-		ID:         "000000000000000000000001",
-		Name:       "service account name",
-		AuthMethod: "client_secret_basic",
-		Roles: []string{
-			string(resources.IAMRoleReporter),
-		},
-		LastLogin: testTime(),
-	}
-)
+	return values[0]
+}

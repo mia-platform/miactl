@@ -17,8 +17,6 @@ package iam
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -58,34 +56,5 @@ func RemoveRoleCmd(options *clioptions.CLIOptions) *cobra.Command {
 }
 
 func removeRoleForEntity(ctx context.Context, client *client.APIClient, changes roleChanges) error {
-	if len(changes.companyID) == 0 {
-		return errors.New("missing company id, please set one with the flag or context")
-	}
-
-	if len(changes.projectID) == 0 {
-		return errors.New("missing project id, please set one with the flag or context")
-	}
-
-	if len(changes.entityID) == 0 {
-		return errors.New("missing entity id, please set one with the flag")
-	}
-
-	if len(changes.environmentName) == 0 {
-		empty := ""
-		changes.projectRole = &empty
-	}
-
-	payload := payloadForChanges(changes)
-
-	resp, err := iam.EditIAMResourceRole(ctx, client, changes.companyID, changes.entityID, changes.entityType, payload)
-	if err != nil {
-		return fmt.Errorf("error executing request: %w", err)
-	}
-
-	if err := resp.Error(); err != nil {
-		return err
-	}
-
-	fmt.Printf("%s %s role successfully updated\n", changes.entityType, changes.entityID)
-	return nil
+	return applyRoleChanges(ctx, client, changes)
 }
