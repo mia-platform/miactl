@@ -38,6 +38,10 @@ import (
 const (
 	serviceAccountAuthEndpoint = "/api/m2m/oauth/token"
 	formEncoded                = "application/x-www-form-urlencoded"
+	jwtBearerAssertionType     = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" //nolint:gosec // not a credential
+
+	// Keycloak refuses client assertions that expire in more than 60 seconds
+	assertionDuration = 30 * time.Second
 )
 
 type serviceAccountAuthenticator struct {
@@ -81,6 +85,12 @@ func (saa *serviceAccountAuthenticator) basicAuth() (*oauth2.Token, error) {
 			break
 		}
 		jwt, err = getJWTToken(context.Background(), saa.client, saa.keyID, saa.clientID, key)
+		// with the centralized user management the service accounts are registered on the authorization server,
+		// the Console knows only the ones created before
+		var responseErr *client.ResponseError
+		if errors.As(err, &responseErr) && responseErr.StatusCode() == http.StatusUnauthorized {
+			jwt, err = getJWTTokenWithDiscovery(context.Background(), saa.client, saa.keyID, saa.clientID, key, err)
+		}
 	default:
 		err = errors.New("inconsistent auth configuration")
 	}
@@ -108,29 +118,14 @@ func getClientCredentialsToken(ctx context.Context, apiClient client.Interface, 
 }
 
 func getJWTToken(ctx context.Context, apiClient client.Interface, keyID, clientID string, key *rsa.PrivateKey) (*oauth2.Token, error) {
-	jwsHeader := &jws.Header{
-		Typ:       "JWT",
-		Algorithm: "RS256",
-		KeyID:     keyID,
-	}
-
-	jwsClaim := &jws.ClaimSet{
-		Iss: clientID,
-		Sub: clientID,
-		Aud: "console-client-credentials",
-		PrivateClaims: map[string]interface{}{
-			"jti": uuid.New(),
-		},
-	}
-
-	signedJWS, err := jws.Encode(jwsHeader, jwsClaim, key)
+	signedJWS, err := signAssertion(keyID, clientID, "console-client-credentials", 0, key)
 	if err != nil {
 		return nil, err
 	}
 
 	values := make(url.Values)
 	values.Set("grant_type", "client_credentials")
-	values.Set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
+	values.Set("client_assertion_type", jwtBearerAssertionType)
 	values.Set("client_assertion", signedJWS)
 	values.Set("client_id", clientID)
 	values.Set("token_endpoint_auth_method", "private_key_jwt")
@@ -166,6 +161,53 @@ func getJWTToken(ctx context.Context, apiClient client.Interface, keyID, clientI
 		TokenType:   jwtToken.TokenTipe,
 		Expiry:      time.Now().Add(time.Duration(jwtToken.ExpiresIn) * time.Second),
 	}, nil
+}
+
+// getJWTTokenWithDiscovery requests the token to the authorization server of the Console. When the Console does not
+// have one, it returns consoleErr, the error of the request to the Console.
+func getJWTTokenWithDiscovery(ctx context.Context, apiClient client.Interface, keyID, clientID string, key *rsa.PrivateKey, consoleErr error) (*oauth2.Token, error) {
+	provider, issuer, err := discoverProvider(ctx, apiClient)
+	if err != nil {
+		return nil, consoleErr
+	}
+
+	assertion, err := signAssertion(keyID, clientID, issuer, time.Now().Add(assertionDuration).Unix(), key)
+	if err != nil {
+		return nil, err
+	}
+
+	config := clientcredentials.Config{
+		ClientID:  clientID,
+		TokenURL:  provider.Endpoint().TokenURL,
+		AuthStyle: oauth2.AuthStyleInParams,
+		EndpointParams: url.Values{
+			"client_assertion_type": {jwtBearerAssertionType},
+			"client_assertion":      {assertion},
+		},
+	}
+
+	return config.Token(context.WithValue(ctx, oauth2.HTTPClient, apiClient.HTTPClient()))
+}
+
+// signAssertion returns the signed JWT that authenticates clientID on audience, valid for an hour if expiration is 0.
+func signAssertion(keyID, clientID, audience string, expiration int64, key *rsa.PrivateKey) (string, error) {
+	return jws.Encode(
+		&jws.Header{
+			Typ:       "JWT",
+			Algorithm: "RS256",
+			KeyID:     keyID,
+		},
+		&jws.ClaimSet{
+			Iss: clientID,
+			Sub: clientID,
+			Aud: audience,
+			Exp: expiration,
+			PrivateClaims: map[string]interface{}{
+				"jti": uuid.New(),
+			},
+		},
+		key,
+	)
 }
 
 func rsaKeyFromBase64(base64Data string) (*rsa.PrivateKey, error) {

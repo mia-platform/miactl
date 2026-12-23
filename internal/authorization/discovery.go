@@ -36,33 +36,45 @@ type protectedResourceMetadata struct {
 	AuthorizationServers []string `json:"authorization_servers"` //nolint:tagliatelle
 }
 
-// discoverOAuthConfig fetches /.well-known/oauth-protected-resource from the API
+// discoverProvider fetches /.well-known/oauth-protected-resource from the API
 // base URL (RFC 9728), extracts the first authorization server, and performs OIDC
-// discovery on it (RFC 8414 / OpenID Connect Discovery). Returns a ready
-// *oauth2.Config, or an error if the resource metadata is unavailable or OIDC
+// discovery on it (RFC 8414 / OpenID Connect Discovery). Returns the provider and
+// its issuer, or an error if the resource metadata is unavailable or OIDC
 // discovery fails.
-func discoverOAuthConfig(ctx context.Context, apiClient client.Interface) (*oauth2.Config, error) {
+func discoverProvider(ctx context.Context, apiClient client.Interface) (*oidc.Provider, string, error) {
 	response, err := apiClient.Get().APIPath(protectedResourceMetadataPath).Do(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("fetching resource metadata: %w", err)
+		return nil, "", fmt.Errorf("fetching resource metadata: %w", err)
 	}
 	if err := response.Error(); err != nil {
-		return nil, fmt.Errorf("resource metadata not available: %w", err)
+		return nil, "", fmt.Errorf("resource metadata not available: %w", err)
 	}
 
 	var metadata protectedResourceMetadata
 	if err := response.ParseResponse(&metadata); err != nil {
-		return nil, fmt.Errorf("parsing resource metadata: %w", err)
+		return nil, "", fmt.Errorf("parsing resource metadata: %w", err)
 	}
 
 	if len(metadata.AuthorizationServers) == 0 {
-		return nil, errors.New("no authorization_servers listed in resource metadata")
+		return nil, "", errors.New("no authorization_servers listed in resource metadata")
 	}
 
+	issuer := metadata.AuthorizationServers[0]
 	oidcCtx := oidc.ClientContext(ctx, apiClient.HTTPClient())
-	provider, err := oidc.NewProvider(oidcCtx, metadata.AuthorizationServers[0])
+	provider, err := oidc.NewProvider(oidcCtx, issuer)
 	if err != nil {
-		return nil, fmt.Errorf("OIDC discovery for %q: %w", metadata.AuthorizationServers[0], err)
+		return nil, "", fmt.Errorf("OIDC discovery for %q: %w", issuer, err)
+	}
+
+	return provider, issuer, nil
+}
+
+// discoverOAuthConfig returns a ready *oauth2.Config for the user login on the
+// discovered authorization server.
+func discoverOAuthConfig(ctx context.Context, apiClient client.Interface) (*oauth2.Config, error) {
+	provider, _, err := discoverProvider(ctx, apiClient)
+	if err != nil {
+		return nil, err
 	}
 
 	return &oauth2.Config{

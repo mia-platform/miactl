@@ -31,6 +31,11 @@ type ResponseError struct {
 	statusCode int
 }
 
+// StatusCode return the HTTP status code of the api call error
+func (r *ResponseError) StatusCode() int {
+	return r.statusCode
+}
+
 // Error return the message of the api call error
 func (r *ResponseError) Error() string {
 	var out *resources.APIError
